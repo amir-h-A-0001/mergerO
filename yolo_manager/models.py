@@ -49,11 +49,18 @@ class SplitSummary:
 
 
 @dataclass
+class SplitClassCounts:
+    images: dict[SplitName, int]
+    instances: dict[SplitName, int]
+
+
+@dataclass
 class DatasetStats:
     dataset_name: str
     total_images: int
     total_annotations: int
-    class_image_counts: dict[int, int]       # how many images contain class_id
-    class_instance_counts: dict[int, int]    # how many boxes/polygons of class_id
+    class_image_counts: dict[int, int]                 # how many images contain class_id
+    class_instance_counts: dict[int, int]              # how many boxes/polygons of class_id
+    class_split_counts: dict[int, SplitClassCounts]    # per-class train/val/test breakdown
     unlabeled_images: int
     split_summary: SplitSummary
