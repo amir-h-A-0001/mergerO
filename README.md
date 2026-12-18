@@ -4,18 +4,33 @@ A simple project to ease merging of YOLO datasets, complete with a CustomTkinter
 
 ## Folder Setup
 
-Place your YOLO datasets inside a root folder (default: `./datasets`). Each dataset folder should contain a `data.yaml` file and `images/` + `labels/` splits:
+Place your YOLO datasets inside a root folder (default: `./datasets`). Each dataset folder should contain a `data.yaml` file and split folders (`train/`, `val/`, `test/`), each with `images/` and `labels/`:
 
 ```text
 datasets/
 ├── dataset_a/
 │   ├── data.yaml
-│   ├── images/{train,val,test}/
-│   └── labels/{train,val,test}/
+│   ├── train/
+│   │   ├── images/
+│   │   └── labels/
+│   ├── val/
+│   │   ├── images/
+│   │   └── labels/
+│   └── test/
+│       ├── images/
+│       └── labels/
 └── dataset_b/
     ├── data.yaml
-    ├── images/{train,val,test}/
-    └── labels/{train,val,test}/
+    ├── train/
+    │   ├── images/
+    │   └── labels/
+    ├── val/
+    │   ├── images/
+    │   └── labels/
+    └── test/
+        ├── images/
+        └── labels/
+
 ```
 
 ## Install & Run
