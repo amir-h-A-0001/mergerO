@@ -34,6 +34,31 @@ from yolo_manager.discovery import (
 from yolo_manager.gui_adapter import GuiTaskRunner
 from yolo_manager.models import DatasetInfo, ProgressCallback, SampleRecord, SplitName
 
+from yolo_manager.augmentation import (
+    AUGMENTATION_REGISTRY,
+    AugmentationPipelineConfig,
+    augment_dataset,
+    get_preset_config,
+)
+
+from dataclasses import dataclass, field
+
+@dataclass
+class AugmentationWindowOptions:
+    output_name: str | None = None
+    parent_dir: Path | None = None
+    splits: tuple[SplitName, ...] = ("train",)
+    keep_originals: bool = True
+    copies_per_image: int = 1
+    output_suffix: str = "aug"
+    seed: int | None = 42
+    target_size: tuple[int, int] | None = None
+    resize_mode: str = "letterbox"
+    pad_color: tuple[int, int, int] = (114, 114, 114)
+    drop_empty_images: bool = False
+    skip_polygon_samples: bool = True
+    preset: str = "outdoor_driving"
+
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
@@ -171,6 +196,234 @@ def transfer_with_mapping_ratios(
             progress(step, total_steps, f"Transferred class {src_id} -> {dst_id} across splits")
 
     return transferred_by_split
+
+class ExportAugmentWindow(ctk.CTkToplevel):
+    """Modal/popup page to export a new YOLO26 dataset with optional augmentation."""
+
+    def __init__(
+        self,
+        app: "Yolo26ManagerApp",
+        source_ds: DatasetInfo,
+        *,
+        options: AugmentationWindowOptions | None = None,
+    ) -> None:
+        super().__init__(app)
+        self.app = app
+        self.source_ds = source_ds
+        self.options = options or AugmentationWindowOptions(
+            output_name=f"{source_ds.name}_aug",
+            parent_dir=app.datasets_root,
+        )
+        self.title(f"Export & Augment — {source_ds.name}")
+        self.geometry("660x700")
+        self.transient(app)
+        self.grab_set()
+
+        self.config_obj: AugmentationPipelineConfig = get_preset_config("outdoor_driving")
+        self._transform_vars: dict[str, tuple[tk.BooleanVar, ctk.CTkEntry]] = {}
+
+        self._build_ui()
+        self._rebuild_transform_rows()
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(3, weight=1)
+
+        # Output dataset identity & folder
+        meta = ctk.CTkFrame(self)
+        meta.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        meta.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(meta, text="New Dataset Name:").grid(row=0, column=0, sticky="w", padx=8, pady=6)
+        self.name_entry = ctk.CTkEntry(meta)
+        self.name_entry.insert(0, f"{self.source_ds.name}_aug")
+        self.name_entry.grid(row=0, column=1, sticky="ew", padx=8, pady=6)
+
+        ctk.CTkLabel(meta, text="Parent Folder:").grid(row=1, column=0, sticky="w", padx=8, pady=6)
+        parent_row = ctk.CTkFrame(meta, fg_color="transparent")
+        parent_row.grid(row=1, column=1, sticky="ew", padx=8, pady=6)
+        parent_row.grid_columnconfigure(0, weight=1)
+        self.parent_entry = ctk.CTkEntry(parent_row)
+        self.parent_entry.insert(0, str(self.app.datasets_root))
+        self.parent_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ctk.CTkButton(parent_row, text="Browse", width=72, command=self._pick_parent).grid(row=0, column=1)
+
+        # Splits, copies, originals, resize
+        opts = ctk.CTkFrame(self)
+        opts.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
+
+        self.split_vars = {s: tk.BooleanVar(value=(s == "train")) for s in SPLITS}
+        ctk.CTkLabel(opts, text="Augment Splits:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(8, 6), pady=8)
+        for s in SPLITS:
+            ctk.CTkCheckBox(opts, text=s, variable=self.split_vars[s], width=68).pack(side="left", padx=2)
+
+        self.keep_orig_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(opts, text="Keep originals", variable=self.keep_orig_var).pack(side="left", padx=(10, 4))
+
+        ctk.CTkLabel(opts, text="Copies:").pack(side="left", padx=(10, 2))
+        self.copies_entry = ctk.CTkEntry(opts, width=48)
+        self.copies_entry.insert(0, "1")
+        self.copies_entry.pack(side="left", padx=(0, 8))
+
+        resize_frame = ctk.CTkFrame(self)
+        resize_frame.grid(row=2, column=0, sticky="ew", padx=12, pady=6)
+
+        
+
+        self.resize_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(resize_frame, text="Resize", variable=self.resize_var).pack(side="left", padx=(8, 6), pady=6)
+        self.resize_w = ctk.CTkEntry(resize_frame, width=64)
+        self.resize_w.insert(0, "640")
+        self.resize_w.pack(side="left", padx=2)
+        ctk.CTkLabel(resize_frame, text="x").pack(side="left", padx=2)
+        self.resize_h = ctk.CTkEntry(resize_frame, width=64)
+        self.resize_h.insert(0, "640")
+        self.resize_h.pack(side="left", padx=(2, 8))
+
+        self.resize_mode = ctk.CTkComboBox(resize_frame, values=["letterbox", "stretch"], width=110)
+        self.resize_mode.set("letterbox")
+        self.resize_mode.pack(side="left", padx=4)
+
+        ctk.CTkLabel(resize_frame, text="Preset:").pack(side="left", padx=(12, 4))
+        self.preset_combo = ctk.CTkComboBox(
+            resize_frame,
+            values=["outdoor_driving", "low_light_cctv", "aerial_drone", "heavy_occlusion", "none"],
+            width=145,
+            command=self._on_preset_change,
+        )
+        self.preset_combo.set("outdoor_driving")
+        self.preset_combo.pack(side="left", padx=2)
+
+        # Transform toggles + probability
+        box = ctk.CTkFrame(self)
+        box.grid(row=3, column=0, sticky="nsew", padx=12, pady=6)
+        box.grid_rowconfigure(1, weight=1)
+        box.grid_columnconfigure(0, weight=1)
+
+        top_bar = ctk.CTkFrame(box, fg_color="transparent")
+        top_bar.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
+        ctk.CTkLabel(top_bar, text="Transforms (Enabled & Probability)", font=ctk.CTkFont(weight="bold")).pack(side="left")
+        ctk.CTkButton(top_bar, text="Load JSON", width=84, command=self._load_json).pack(side="right", padx=3)
+        ctk.CTkButton(top_bar, text="Save JSON", width=84, command=self._save_json).pack(side="right", padx=3)
+
+        self.transforms_scroll = ctk.CTkScrollableFrame(box)
+        self.transforms_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+
+        # Footer actions
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=4, column=0, sticky="ew", padx=12, pady=(4, 12))
+        ctk.CTkButton(footer, text="Cancel", width=100, fg_color="#374151", command=self.destroy).pack(side="right", padx=4)
+        ctk.CTkButton(footer, text="Create & Export Dataset", height=36, command=self._start_export).pack(side="right", padx=4)
+
+    def _pick_parent(self) -> None:
+        folder = filedialog.askdirectory(initialdir=self.parent_entry.get() or str(self.app.datasets_root))
+        if folder:
+            self.parent_entry.delete(0, "end")
+            self.parent_entry.insert(0, folder)
+
+    def _on_preset_change(self, preset: str) -> None:
+        self.config_obj = AugmentationPipelineConfig(name="none") if preset == "none" else get_preset_config(preset)
+        self._rebuild_transform_rows()
+
+    def _rebuild_transform_rows(self) -> None:
+        for child in self.transforms_scroll.winfo_children():
+            child.destroy()
+        self._transform_vars.clear()
+
+        for key, spec in AUGMENTATION_REGISTRY.items():
+            cfg = self.config_obj.get_transform(key)
+            enabled = cfg.enabled if cfg else False
+            prob = cfg.p if cfg else spec_default_p(key)
+
+            row = ctk.CTkFrame(self.transforms_scroll, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+
+            var = tk.BooleanVar(value=enabled)
+            chk = ctk.CTkCheckBox(row, text=f"{spec.label}  [{spec.category}]", variable=var)
+            chk.pack(side="left", padx=4)
+
+            p_entry = ctk.CTkEntry(row, width=62)
+            p_entry.insert(0, f"{prob:.2f}")
+            p_entry.pack(side="right", padx=4)
+            ctk.CTkLabel(row, text="p:", text_color="#94a3b8").pack(side="right")
+
+            self._transform_vars[key] = (var, p_entry)
+
+    def _load_json(self) -> None:
+        path = filedialog.askopenfilename(filetypes=[("JSON files", "*.json")])
+        if not path:
+            return
+        self.config_obj = AugmentationPipelineConfig.load_json(path)
+        self._rebuild_transform_rows()
+
+    def _save_json(self) -> None:
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON files", "*.json")])
+        if not path:
+            return
+        self._collect_config().save_json(path)
+        messagebox.showinfo("Saved", f"Pipeline saved to:\n{path}")
+
+    def _collect_config(self) -> AugmentationPipelineConfig:
+        cfg = self.config_obj
+        cfg.name = self.name_entry.get().strip() or f"{self.source_ds.name}_aug"
+        cfg.keep_originals = self.keep_orig_var.get()
+        cfg.copies_per_image = max(1, int(self.copies_entry.get() or "1"))
+
+        if self.resize_var.get():
+            w = max(32, int(self.resize_w.get() or "640"))
+            h = max(32, int(self.resize_h.get() or "640"))
+            cfg.target_size = (w, h)
+            setattr(cfg, "resize_mode", self.resize_mode.get())
+        else:
+            cfg.target_size = None
+
+        for key, (var, p_entry) in self._transform_vars.items():
+            try:
+                p_val = float(p_entry.get())
+            except ValueError:
+                p_val = 0.5
+            cfg.set_transform(key, enabled=var.get(), p=p_val)
+        return cfg
+
+    def _start_export(self) -> None:
+        out_name = self.name_entry.get().strip()
+        parent_dir = Path(self.parent_entry.get().strip() or str(self.app.datasets_root))
+        if not out_name:
+            messagebox.showwarning("Missing Name", "Enter a name for the new dataset.")
+            return
+
+        selected_splits = tuple(s for s in SPLITS if self.split_vars[s].get())
+        try:
+            cfg = self._collect_config()
+        except ValueError as exc:
+            messagebox.showerror("Invalid Option", str(exc))
+            return
+
+        self.destroy()
+
+        def _on_done(created_ds: DatasetInfo) -> None:
+            def _ui() -> None:
+                self.app.datasets_root = parent_dir.resolve()
+                self.app.refresh_datasets()
+                self.app.select_dataset(created_ds.name)
+                messagebox.showinfo("Export Complete", f"Created dataset at:\n{created_ds.root}")
+            self.app.after(0, _ui)
+
+        self.app.runner.submit(
+            augment_dataset,
+            self.source_ds,
+            parent_dir,
+            out_name,
+            cfg,
+            splits=selected_splits,
+            on_progress=self.app.set_status,
+            on_done=_on_done,
+            on_error=lambda e: self.app.after(0, lambda: messagebox.showerror("Export Error", str(e))),
+        )
+
+
+def spec_default_p(key: str) -> float:
+    return 0.4 if key in {"mosaic", "mixup"} else 0.5
 
 
 class StatCard(ctk.CTkFrame):
@@ -724,6 +977,27 @@ class Yolo26ManagerApp(ctk.CTk):
             row=6, column=0, sticky="ew", padx=10, pady=(2, 10)
         )
 
+        export_row = ctk.CTkFrame(right, fg_color="transparent")
+        export_row.grid(row=6, column=0, sticky="ew", padx=10, pady=(2, 10))
+        export_row.grid_columnconfigure(0, weight=1)
+        export_row.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkButton(
+            export_row,
+            text="Add All Chosen Classes (Ratio Split)",
+            height=36,
+            command=self.run_mapped_transfer,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        ctk.CTkButton(
+            export_row,
+            text="Export...",
+            height=36,
+            fg_color="#1f6feb",
+            hover_color="#1958c2",
+            command=self.open_export_augment_window,
+        ).grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
         # BOTTOM: Progress & status
         status = ctk.CTkFrame(self)
         status.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 8))
@@ -779,6 +1053,16 @@ class Yolo26ManagerApp(ctk.CTk):
         else:
             self.current_ds = None
             self.ds_title.configure(text="No datasets found")
+
+    def open_export_augment_window(
+        self,
+        *,
+        options: AugmentationWindowOptions | None = None,
+    ) -> None:
+        if not self.current_ds:
+            messagebox.showwarning("No Dataset", "Select a source dataset first.")
+            return
+        ExportAugmentWindow(self, self.current_ds, options=options)
 
     def select_dataset(self, name: str) -> None:
         ds = next((d for d in self.datasets if d.name == name), None)
@@ -1110,6 +1394,9 @@ class Yolo26ManagerApp(ctk.CTk):
         )
 
 
+
+
 if __name__ == "__main__":
     app = Yolo26ManagerApp("./datasets")
     app.mainloop()
+
