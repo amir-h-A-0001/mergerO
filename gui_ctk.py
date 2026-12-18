@@ -32,7 +32,7 @@ from yolo_manager.discovery import (
     write_label_file,
 )
 from yolo_manager.gui_adapter import GuiTaskRunner
-from yolo_manager.models import DatasetInfo, SampleRecord, SplitName
+from yolo_manager.models import DatasetInfo, ProgressCallback, SampleRecord, SplitName
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -46,38 +46,76 @@ def class_color_hex(class_id: int) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-def transfer_with_mapping(
+def _write_yaml_names(dataset: DatasetInfo) -> None:
+    payload = {
+        "path": str(dataset.root),
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "names": {int(k): str(v) for k, v in sorted(dataset.names.items())},
+    }
+    with dataset.yaml_path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(payload, f, sort_keys=False)
+
+
+def _normalize_ratios(ratios: dict[SplitName, float]) -> dict[SplitName, float]:
+    cleaned = {s: max(0.0, float(ratios.get(s, 0.0))) for s in SPLITS}
+    total = sum(cleaned.values())
+    if total <= 0:
+        return {"train": 1.0, "val": 0.0, "test": 0.0}
+    return {s: cleaned[s] / total for s in SPLITS}
+
+
+def _allocate_counts(total: int, ratios: dict[SplitName, float]) -> dict[SplitName, int]:
+    """Largest-remainder allocation so split counts always sum to `total`."""
+    if total <= 0:
+        return {s: 0 for s in SPLITS}
+    norm = _normalize_ratios(ratios)
+    raw = {s: total * norm[s] for s in SPLITS}
+    counts = {s: int(raw[s]) for s in SPLITS}
+    remainder = total - sum(counts.values())
+    order = sorted(SPLITS, key=lambda s: (raw[s] - counts[s], norm[s]), reverse=True)
+    for s in order[:remainder]:
+        counts[s] += 1
+    return counts
+
+
+def transfer_with_mapping_ratios(
     source: DatasetInfo,
     target: DatasetInfo,
     mapping: dict[int, int],
     counts_per_class: dict[int, int],
     *,
-    target_split: SplitName = "train",
+    split_ratios: dict[SplitName, float] | None = None,
     move: bool = False,
     seed: int | None = 42,
-    progress: Callable[[int, int, str], None] | None = None,
-) -> int:
-    """Transfer selected source classes using an explicit {src_class_id: dst_class_id} map."""
-    total_transferred = 0
+    progress: ProgressCallback | None = None,
+) -> dict[SplitName, int]:
+    """Transfer all mapped classes into target across arbitrary train/val/test ratios."""
+    ratios = _normalize_ratios(split_ratios or {"train": 0.7, "val": 0.2, "test": 0.1})
+    transferred_by_split: dict[SplitName, int] = {s: 0 for s in SPLITS}
+
     items = [(src_id, dst_id) for src_id, dst_id in mapping.items() if src_id in source.names]
     total_steps = max(1, len(items))
 
-    for step, (src_id, dst_id) in enumerate(items, start=1):
-        count = max(0, counts_per_class.get(src_id, 0))
-        if count == 0:
-            continue
-
+    yaml_dirty = False
+    for src_id, dst_id in items:
         if dst_id not in target.names:
             target.names[dst_id] = source.names[src_id]
-            yaml_payload = {
-                "path": str(target.root),
-                "train": "images/train",
-                "val": "images/val",
-                "test": "images/test",
-                "names": {int(k): str(v) for k, v in sorted(target.names.items())},
-            }
-            with target.yaml_path.open("w", encoding="utf-8") as f:
-                yaml.safe_dump(yaml_payload, f, sort_keys=False)
+            yaml_dirty = True
+    if yaml_dirty:
+        _write_yaml_names(target)
+
+    for split in SPLITS:
+        target.split_images[split].mkdir(parents=True, exist_ok=True)
+        target.split_labels[split].mkdir(parents=True, exist_ok=True)
+
+    seen_dest_images: set[Path] = set()
+
+    for step, (src_id, dst_id) in enumerate(items, start=1):
+        want = max(0, int(counts_per_class.get(src_id, 0)))
+        if want == 0:
+            continue
 
         candidates: list[tuple[SplitName, Path, Path]] = []
         for split in SPLITS:
@@ -90,39 +128,49 @@ def transfer_with_mapping(
         rng = random.Random(seed)
         if seed is not None:
             rng.shuffle(candidates)
-        selected = candidates[:count]
+        selected = candidates[:want]
 
-        dst_img_dir = target.split_images[target_split]
-        dst_lbl_dir = target.split_labels[target_split]
-        dst_img_dir.mkdir(parents=True, exist_ok=True)
-        dst_lbl_dir.mkdir(parents=True, exist_ok=True)
+        alloc = _allocate_counts(len(selected), ratios)
+        cursor = 0
 
-        for split, src_img, src_lbl in selected:
-            dst_img = dst_img_dir / f"{source.name}_{split}_{src_img.name}"
-            dst_lbl = dst_lbl_dir / f"{dst_img.stem}.txt"
+        for dst_split in SPLITS:
+            n_split = alloc[dst_split]
+            chunk = selected[cursor : cursor + n_split]
+            cursor += n_split
 
-            if move:
-                shutil.move(str(src_img), str(dst_img))
-                if src_lbl.exists():
-                    shutil.move(str(src_lbl), str(dst_lbl))
-            else:
-                shutil.copy2(src_img, dst_img)
-                if src_lbl.exists():
-                    shutil.copy2(src_lbl, dst_lbl)
+            dst_img_dir = target.split_images[dst_split]
+            dst_lbl_dir = target.split_labels[dst_split]
 
-            if dst_lbl.exists():
-                labels = parse_label_file(dst_lbl)
-                for lbl in labels:
-                    if lbl.class_id == src_id:
-                        lbl.class_id = dst_id
-                write_label_file(dst_lbl, labels)
+            for src_split, src_img, src_lbl in chunk:
+                dst_img = dst_img_dir / f"{source.name}_{src_split}_{src_img.name}"
+                dst_lbl = dst_lbl_dir / f"{dst_img.stem}.txt"
 
-            total_transferred += 1
+                if dst_img in seen_dest_images:
+                    continue
+                seen_dest_images.add(dst_img)
+
+                if move and src_img.exists():
+                    shutil.move(str(src_img), str(dst_img))
+                    if src_lbl.exists():
+                        shutil.move(str(src_lbl), str(dst_lbl))
+                elif src_img.exists():
+                    shutil.copy2(src_img, dst_img)
+                    if src_lbl.exists():
+                        shutil.copy2(src_lbl, dst_lbl)
+
+                if dst_lbl.exists():
+                    labels = parse_label_file(dst_lbl)
+                    for lbl in labels:
+                        if lbl.class_id == src_id:
+                            lbl.class_id = dst_id
+                    write_label_file(dst_lbl, labels)
+
+                transferred_by_split[dst_split] += 1
 
         if progress:
-            progress(step, total_steps, f"Mapped class {src_id} -> {dst_id}")
+            progress(step, total_steps, f"Transferred class {src_id} -> {dst_id} across splits")
 
-    return total_transferred
+    return transferred_by_split
 
 
 class StatCard(ctk.CTkFrame):
@@ -208,7 +256,6 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         self._src_y: dict[int, float] = {}
         self._dst_y: dict[int, float] = {}
 
-        # Compact guide strip
         guide = ctk.CTkFrame(self, fg_color="#1b2029", corner_radius=6)
         guide.pack(fill="x", padx=8, pady=(8, 4))
         self.guide_label = ctk.CTkLabel(
@@ -221,7 +268,6 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         )
         self.guide_label.pack(anchor="w", padx=8, pady=5)
 
-        # Graph canvas
         self.canvas = tk.Canvas(
             self,
             height=210,
@@ -443,7 +489,10 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
                 src_x, y - 12, src_x + src_box_w, y + 12,
                 fill=fill, outline=outline, width=2 if active else 1,
             )
-            self.canvas.create_oval(src_x + src_box_w - 5, y - 5, src_x + src_box_w + 5, y + 5, fill=color, outline="#14171d")
+            self.canvas.create_oval(
+                src_x + src_box_w - 5, y - 5, src_x + src_box_w + 5, y + 5,
+                fill=color, outline="#14171d",
+            )
             self.canvas.create_text(
                 src_x + 7, y, text=f"{src_id}:{self.src_classes[src_id]}",
                 anchor="w", fill="#e6edf3" if included else "#7d8590", font=("TkDefaultFont", 9),
@@ -454,8 +503,14 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             y = 10 + (i + 0.5) * dst_step
             self._dst_y[dst_id] = y
             color = class_color_hex(dst_id)
-            self.canvas.create_rectangle(dst_x, y - 12, dst_x + dst_box_w, y + 12, fill="#1f242e", outline=color, width=1)
-            self.canvas.create_oval(dst_x - 5, y - 5, dst_x + 5, y + 5, fill=color, outline="#14171d")
+            self.canvas.create_rectangle(
+                dst_x, y - 12, dst_x + dst_box_w, y + 12,
+                fill="#1f242e", outline=color, width=1,
+            )
+            self.canvas.create_oval(
+                dst_x - 5, y - 5, dst_x + 5, y + 5,
+                fill=color, outline="#14171d",
+            )
             self.canvas.create_text(
                 dst_x + 7, y, text=f"{dst_id}:{self.dst_classes.get(dst_id, f'class_{dst_id}')}",
                 anchor="w", fill="#e6edf3", font=("TkDefaultFont", 9),
@@ -483,10 +538,10 @@ class Yolo26ManagerApp(ctk.CTk):
     def __init__(self, initial_root: str | Path = "./datasets") -> None:
         super().__init__()
         self.title("YOLO26 Dataset Manager")
-        self.geometry("1480x900")
+        self.geometry("1520x920")
 
         self.runner = GuiTaskRunner(max_workers=1)
-        self.datasets_root = Path(initial_root)
+        self.datasets_root = Path(initial_root).resolve()
         self.datasets: list[DatasetInfo] = []
         self.current_ds: DatasetInfo | None = None
 
@@ -499,32 +554,37 @@ class Yolo26ManagerApp(ctk.CTk):
         self.refresh_datasets()
 
     def _build_layout(self) -> None:
-        self.grid_columnconfigure(0, weight=0, minsize=230)
-        self.grid_columnconfigure(1, weight=1, minsize=560)
-        self.grid_columnconfigure(2, weight=0, minsize=415)
+        self.grid_columnconfigure(0, weight=0, minsize=235)
+        self.grid_columnconfigure(1, weight=1, minsize=580)
+        self.grid_columnconfigure(2, weight=0, minsize=425)
         self.grid_rowconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=0)
 
         # LEFT: Available datasets
         left = ctk.CTkFrame(self)
         left.grid(row=0, column=0, sticky="nsew", padx=(8, 4), pady=8)
-        left.grid_rowconfigure(2, weight=1)
+        left.grid_rowconfigure(3, weight=1)
 
         ctk.CTkLabel(left, text="Datasets", font=ctk.CTkFont(size=16, weight="bold")).grid(
-            row=0, column=0, padx=10, pady=(10, 4), sticky="w"
+            row=0, column=0, padx=10, pady=(10, 2), sticky="w"
         )
+        self.root_label = ctk.CTkLabel(
+            left, text=str(self.datasets_root), font=ctk.CTkFont(size=10),
+            text_color="#94a3b8", wraplength=215, justify="left",
+        )
+        self.root_label.grid(row=1, column=0, padx=10, pady=(0, 4), sticky="w")
 
         btn_row = ctk.CTkFrame(left, fg_color="transparent")
-        btn_row.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
+        btn_row.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
         ctk.CTkButton(btn_row, text="Folder", width=66, command=self.pick_root_folder).pack(side="left", padx=2)
         ctk.CTkButton(btn_row, text="Refresh", width=66, command=self.refresh_datasets).pack(side="left", padx=2)
         ctk.CTkButton(btn_row, text="+ New", width=66, command=self.open_create_dataset_dialog).pack(side="right", padx=2)
 
         self.ds_listbox = ctk.CTkScrollableFrame(left)
-        self.ds_listbox.grid(row=2, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        self.ds_listbox.grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 8))
         self.ds_buttons: dict[str, ctk.CTkButton] = {}
 
-        # MIDDLE: Nicer stats + split ratio + single-sample inspector
+        # MIDDLE: Stats, split ratio bar, per-split class table, single-sample inspector
         mid = ctk.CTkFrame(self)
         mid.grid(row=0, column=1, sticky="nsew", padx=4, pady=8)
         mid.grid_rowconfigure(4, weight=1)
@@ -533,7 +593,6 @@ class Yolo26ManagerApp(ctk.CTk):
         self.ds_title = ctk.CTkLabel(mid, text="No dataset selected", font=ctk.CTkFont(size=18, weight="bold"))
         self.ds_title.grid(row=0, column=0, sticky="w", padx=12, pady=(10, 4))
 
-        # KPI Stat Cards
         cards_row = ctk.CTkFrame(mid, fg_color="transparent")
         cards_row.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 4))
         for i in range(4):
@@ -547,7 +606,6 @@ class Yolo26ManagerApp(ctk.CTk):
         self.card_annotations.grid(row=0, column=2, sticky="ew", padx=3)
         self.card_unlabeled.grid(row=0, column=3, sticky="ew", padx=3)
 
-        # Split ratio bar + class table
         stats_box = ctk.CTkFrame(mid)
         stats_box.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
         stats_box.grid_columnconfigure(0, weight=1)
@@ -555,7 +613,9 @@ class Yolo26ManagerApp(ctk.CTk):
         self.split_bar = SplitRatioBar(stats_box)
         self.split_bar.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
 
-        self.class_table = ctk.CTkTextbox(stats_box, height=120, state="disabled", font=ctk.CTkFont(family="Consolas", size=12))
+        self.class_table = ctk.CTkTextbox(
+            stats_box, height=125, state="disabled", font=ctk.CTkFont(family="Consolas", size=12)
+        )
         self.class_table.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
 
         actions = ctk.CTkFrame(stats_box, fg_color="transparent")
@@ -568,7 +628,6 @@ class Yolo26ManagerApp(ctk.CTk):
             fg_color="#8b2635", hover_color="#6e1d29", command=self.remove_current_sample,
         ).pack(side="right", padx=3)
 
-        # Single-sample inspector
         inspector = ctk.CTkFrame(mid)
         inspector.grid(row=4, column=0, sticky="nsew", padx=10, pady=(4, 10))
         inspector.grid_rowconfigure(2, weight=1)
@@ -609,10 +668,10 @@ class Yolo26ManagerApp(ctk.CTk):
         )
         self.sample_meta_label.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 6))
 
-        # RIGHT: Transfer studio + mapping guide + graph mapper
+        # RIGHT: Transfer studio + ratio inputs + graph mapper
         right = ctk.CTkFrame(self)
         right.grid(row=0, column=2, sticky="nsew", padx=(4, 8), pady=8)
-        right.grid_rowconfigure(4, weight=1)
+        right.grid_rowconfigure(5, weight=1)
         right.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(right, text="Transfer Classes", font=ctk.CTkFont(size=16, weight="bold")).grid(
@@ -622,34 +681,47 @@ class Yolo26ManagerApp(ctk.CTk):
         tgt_row = ctk.CTkFrame(right, fg_color="transparent")
         tgt_row.grid(row=1, column=0, sticky="ew", padx=8, pady=2)
         ctk.CTkLabel(tgt_row, text="Target:").pack(side="left", padx=(0, 4))
-        self.target_ds_combo = ctk.CTkComboBox(tgt_row, values=[], width=205, command=lambda _v: self.sync_mapper_classes())
+        self.target_ds_combo = ctk.CTkComboBox(tgt_row, values=[], width=215, command=lambda _v: self.sync_mapper_classes())
         self.target_ds_combo.pack(side="left", padx=2)
         ctk.CTkButton(tgt_row, text="+Cls", width=48, command=self.add_target_class_dialog).pack(side="right")
 
         opt_row = ctk.CTkFrame(right, fg_color="transparent")
         opt_row.grid(row=2, column=0, sticky="ew", padx=8, pady=2)
-        self.target_split_combo = ctk.CTkComboBox(opt_row, values=["train", "val", "test"], width=88)
-        self.target_split_combo.set("train")
-        self.target_split_combo.pack(side="left", padx=2)
-
         self.move_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(opt_row, text="Move", variable=self.move_var, width=62).pack(side="left", padx=4)
+        ctk.CTkCheckBox(opt_row, text="Move files", variable=self.move_var, width=90).pack(side="left", padx=2)
 
-        self.default_count_entry = ctk.CTkEntry(opt_row, width=52)
+        ctk.CTkButton(opt_row, text="All", width=46, height=24, command=lambda: self.mapper.set_all_included(True)).pack(side="left", padx=2)
+        ctk.CTkButton(opt_row, text="None", width=52, height=24, command=lambda: self.mapper.set_all_included(False)).pack(side="left", padx=2)
+
+        self.default_count_entry = ctk.CTkEntry(opt_row, width=50)
         self.default_count_entry.insert(0, "20")
         self.default_count_entry.pack(side="right", padx=2)
-        ctk.CTkButton(opt_row, text="Set All", width=54, command=self.apply_default_count).pack(side="right", padx=2)
+        ctk.CTkButton(opt_row, text="Set All", width=52, command=self.apply_default_count).pack(side="right", padx=2)
 
-        bulk_row = ctk.CTkFrame(right, fg_color="transparent")
-        bulk_row.grid(row=3, column=0, sticky="ew", padx=8, pady=(2, 0))
-        ctk.CTkButton(bulk_row, text="Include All", width=85, height=24, command=lambda: self.mapper.set_all_included(True)).pack(side="left", padx=2)
-        ctk.CTkButton(bulk_row, text="Clear All", width=85, height=24, command=lambda: self.mapper.set_all_included(False)).pack(side="left", padx=2)
+        ratio_row = ctk.CTkFrame(right, fg_color="#1b2029", corner_radius=6)
+        ratio_row.grid(row=3, column=0, sticky="ew", padx=8, pady=(4, 0))
+        ctk.CTkLabel(ratio_row, text="Split Ratio:", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=(8, 4), pady=5)
+
+        self.ratio_train = ctk.CTkEntry(ratio_row, width=48)
+        self.ratio_train.insert(0, "0.7")
+        self.ratio_train.pack(side="left", padx=2, pady=5)
+        ctk.CTkLabel(ratio_row, text="tr", font=ctk.CTkFont(size=11)).pack(side="left")
+
+        self.ratio_val = ctk.CTkEntry(ratio_row, width=48)
+        self.ratio_val.insert(0, "0.2")
+        self.ratio_val.pack(side="left", padx=(6, 2), pady=5)
+        ctk.CTkLabel(ratio_row, text="va", font=ctk.CTkFont(size=11)).pack(side="left")
+
+        self.ratio_test = ctk.CTkEntry(ratio_row, width=48)
+        self.ratio_test.insert(0, "0.1")
+        self.ratio_test.pack(side="left", padx=(6, 2), pady=5)
+        ctk.CTkLabel(ratio_row, text="te", font=ctk.CTkFont(size=11)).pack(side="left")
 
         self.mapper = ClassTransferMapperCanvas(right)
-        self.mapper.grid(row=4, column=0, sticky="nsew", padx=6, pady=6)
+        self.mapper.grid(row=5, column=0, sticky="nsew", padx=6, pady=6)
 
-        ctk.CTkButton(right, text="Execute Mapped Transfer", height=36, command=self.run_mapped_transfer).grid(
-            row=5, column=0, sticky="ew", padx=10, pady=(2, 10)
+        ctk.CTkButton(right, text="Add All Chosen Classes (Ratio Split)", height=36, command=self.run_mapped_transfer).grid(
+            row=6, column=0, sticky="ew", padx=10, pady=(2, 10)
         )
 
         # BOTTOM: Progress & status
@@ -671,11 +743,15 @@ class Yolo26ManagerApp(ctk.CTk):
     def pick_root_folder(self) -> None:
         folder = filedialog.askdirectory(initialdir=str(self.datasets_root))
         if folder:
-            self.datasets_root = Path(folder)
+            self.datasets_root = Path(folder).resolve()
+            self.root_label.configure(text=str(self.datasets_root))
             self.refresh_datasets()
 
     def refresh_datasets(self) -> None:
+        self.datasets_root.mkdir(parents=True, exist_ok=True)
+        self.root_label.configure(text=str(self.datasets_root))
         self.datasets = get_available_datasets(self.datasets_root)
+
         for btn in self.ds_buttons.values():
             btn.destroy()
         self.ds_buttons.clear()
@@ -726,7 +802,7 @@ class Yolo26ManagerApp(ctk.CTk):
         ]
         lines.append("-" * 66)
         for cid, cname in classes.items():
-            sc = stats.class_split_counts.get(cid)
+            sc = stats.class_split_counts.get(cid) if hasattr(stats, "class_split_counts") else None
             tr = sc.images["train"] if sc else 0
             va = sc.images["val"] if sc else 0
             te = sc.images["test"] if sc else 0
@@ -783,28 +859,36 @@ class Yolo26ManagerApp(ctk.CTk):
             return
         next_id = (max(target_ds.names.keys()) + 1) if target_ds.names else 0
         target_ds.names[next_id] = cname.strip()
-        with target_ds.yaml_path.open("w", encoding="utf-8") as f:
-            yaml.safe_dump(
-                {
-                    "path": str(target_ds.root),
-                    "train": "images/train",
-                    "val": "images/val",
-                    "test": "images/test",
-                    "names": dict(sorted(target_ds.names.items())),
-                },
-                f,
-                sort_keys=False,
-            )
+        _write_yaml_names(target_ds)
         self.sync_mapper_classes()
 
     def open_create_dataset_dialog(self) -> None:
-        dlg = ctk.CTkInputDialog(title="New YOLO26 Dataset", text="Name,comma-separated classes (e.g. ds3,car,person):")
+        dlg = ctk.CTkInputDialog(
+            title="New YOLO26 Dataset",
+            text="Format: name,class1,class2,...  (e.g. ds3,car,person)",
+        )
         raw = dlg.get_input()
-        if not raw or "," not in raw:
+        if raw is None:
             return
+
         parts = [p.strip() for p in raw.split(",") if p.strip()]
-        create_dataset(self.datasets_root, parts[0], parts[1:])
+        if len(parts) < 2:
+            messagebox.showwarning(
+                "Invalid Input",
+                "Enter a dataset name and at least one class, separated by commas.\nExample: ds3,car,person",
+            )
+            return
+
+        ds_name, class_names = parts[0], parts[1:]
+        try:
+            created = create_dataset(self.datasets_root, ds_name, class_names)
+        except Exception as exc:
+            messagebox.showerror("Create Dataset Failed", str(exc))
+            return
+
         self.refresh_datasets()
+        self.select_dataset(created.name)
+        messagebox.showinfo("Dataset Created", f"Created at:\n{created.root}")
 
     def open_rename_dialog(self) -> None:
         if not self.current_ds:
@@ -986,19 +1070,42 @@ class Yolo26ManagerApp(ctk.CTk):
             messagebox.showinfo("Nothing Selected", "Check at least one source class to transfer.")
             return
 
-        target_split: SplitName = self.target_split_combo.get()  # type: ignore[assignment]
+        try:
+            ratios: dict[SplitName, float] = {
+                "train": float(self.ratio_train.get() or 0),
+                "val": float(self.ratio_val.get() or 0),
+                "test": float(self.ratio_test.get() or 0),
+            }
+        except ValueError:
+            messagebox.showerror("Invalid Ratio", "Enter numeric train, val, and test split weights.")
+            return
+
+        if sum(max(0.0, v) for v in ratios.values()) <= 0:
+            messagebox.showerror("Invalid Ratio", "At least one split ratio must be greater than 0.")
+            return
+
         move = self.move_var.get()
 
+        def _on_done(summary: dict[SplitName, int]) -> None:
+            def _ui() -> None:
+                self.select_dataset(self.current_ds.name)
+                messagebox.showinfo(
+                    "Transfer Complete",
+                    f"Added to {target_ds.name}:\n"
+                    f"train: {summary['train']} | val: {summary['val']} | test: {summary['test']}",
+                )
+            self.after(0, _ui)
+
         self.runner.submit(
-            transfer_with_mapping,
+            transfer_with_mapping_ratios,
             self.current_ds,
             target_ds,
             active_map,
             active_counts,
-            target_split=target_split,
+            split_ratios=ratios,
             move=move,
             on_progress=self.set_status,
-            on_done=lambda _total: self.after(0, lambda: self.select_dataset(self.current_ds.name)),
+            on_done=_on_done,
             on_error=lambda e: self.after(0, lambda: messagebox.showerror("Transfer Error", str(e))),
         )
 
