@@ -1,0 +1,57 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+*.dll
+
+datasets/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.conda/
+
+# Packaging & build artifacts (PyInstaller / Nuitka / setuptools)
+build/
+dist/
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+*.egg-info/
+.eggs/
+
+# Dataset staging & caches (matches mutations.py & YOLO caches)
+.resplit_staging/
+*.cache
+labels.cache
+
+# Large YOLO datasets (uncomment if datasets live inside the repo)
+# datasets/
+# **/images/
+# **/labels/
+
+# Logs, temp files, and previews
+*.log
+*.tmp
+*.bak
+thumbs.db
+Thumbs.db
+.DS_Store
+
+# Testing & linters
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+coverage.xml
+.coverage
+
+# IDEs & editors
+.vscode/
+.idea/
+*.swp
+*.swo

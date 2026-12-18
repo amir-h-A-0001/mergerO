@@ -1,0 +1,68 @@
+from __future__ import annotations
+
+from collections import Counter
+
+from .discovery import SPLITS, iter_split_images, label_path_for_image, parse_label_file
+from .models import DatasetInfo, DatasetStats, SplitName, SplitSummary
+
+
+def get_split_summary(dataset: DatasetInfo) -> SplitSummary:
+    counts: dict[SplitName, int] = {}
+    for split in SPLITS:
+        counts[split] = len(iter_split_images(dataset.split_images[split]))
+
+    total = sum(counts.values())
+    ratios: dict[SplitName, float] = {
+        split: (counts[split] / total if total > 0 else 0.0)
+        for split in SPLITS
+    }
+    return SplitSummary(counts=counts, ratios=ratios, total=total)
+
+
+def get_class_sample_counts(
+    dataset: DatasetInfo,
+    *,
+    count_mode: str = "instances",  # "instances" | "images"
+) -> dict[int, int]:
+    """Return {class_id: count} across train/val/test."""
+    stats = get_dataset_stats(dataset)
+    if count_mode == "images":
+        return dict(stats.class_image_counts)
+    return dict(stats.class_instance_counts)
+
+
+def get_dataset_stats(dataset: DatasetInfo) -> DatasetStats:
+    split_summary = get_split_summary(dataset)
+    img_counts: Counter[int] = Counter()
+    inst_counts: Counter[int] = Counter()
+    total_images = 0
+    total_annotations = 0
+    unlabeled_images = 0
+
+    for split in SPLITS:
+        images = iter_split_images(dataset.split_images[split])
+        total_images += len(images)
+        for img_path in images:
+            lbl_path = label_path_for_image(dataset, split, img_path)
+            labels = parse_label_file(lbl_path)
+            if not labels:
+                unlabeled_images += 1
+                continue
+            total_annotations += len(labels)
+            seen_in_image = set()
+            for lbl in labels:
+                inst_counts[lbl.class_id] += 1
+                seen_in_image.add(lbl.class_id)
+            for cls_id in seen_in_image:
+                img_counts[cls_id] += 1
+
+    all_ids = set(dataset.names.keys()) | set(img_counts.keys()) | set(inst_counts.keys())
+    return DatasetStats(
+        dataset_name=dataset.name,
+        total_images=total_images,
+        total_annotations=total_annotations,
+        class_image_counts={cid: img_counts[cid] for cid in sorted(all_ids)},
+        class_instance_counts={cid: inst_counts[cid] for cid in sorted(all_ids)},
+        unlabeled_images=unlabeled_images,
+        split_summary=split_summary,
+    )
