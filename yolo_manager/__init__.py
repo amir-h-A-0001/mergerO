@@ -1,4 +1,5 @@
 from .discovery import get_available_datasets, get_classes, load_dataset
+from .image_io import open_rgb_upright
 from .models import DatasetInfo, DatasetStats, LabelLine, SampleRecord, SplitSummary
 from .mutations import (
     change_split_distribution,
@@ -22,6 +23,7 @@ __all__ = [
     "LabelLine",
     "SampleRecord",
     "SplitSummary",
+    "open_rgb_upright",
     "get_available_datasets",
     "get_classes",
     "load_dataset",

@@ -20,6 +20,7 @@ from .discovery import (
     parse_label_file,
     write_label_file,
 )
+from .image_io import open_rgb_upright
 from .models import DatasetInfo, LabelLine, ProgressCallback, SplitName
 
 ParamKind = Literal["bool", "int", "float", "choice", "tuple2_float", "tuple2_int"]
@@ -444,7 +445,13 @@ def apply_single_sample_augmentation(
     rng: random.Random,
     donors: list[tuple[Image.Image, list[LabelLine]]] | None = None,
 ) -> tuple[Image.Image, list[LabelLine]]:
-    """Apply configured single-image and optional multi-image YOLO26 augmentations."""
+    """Apply configured single-image and optional multi-image YOLO26 augmentations.
+
+    Callers pass images already loaded upright (see ``open_rgb_upright``); the
+    ``w, h`` below are therefore the post-EXIF-transpose dimensions and every
+    geometric transform stays aligned with the normalized label coordinates.
+    Saved outputs are re-encoded without the stale EXIF Orientation tag.
+    """
     img = image.convert("RGB")
     cur_labels = [LabelLine(lbl.class_id, list(lbl.coords)) for lbl in labels]
 
@@ -602,7 +609,7 @@ def apply_single_sample_augmentation(
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q)
             buf.seek(0)
-            img = Image.open(buf).convert("RGB")
+            img = ImageOps.exif_transpose(Image.open(buf)).convert("RGB")
         elif cfg.key == "cutout":
             holes = max(1, int(p.get("holes", 4)))
             max_frac = float(p.get("max_frac", 0.14))
@@ -734,7 +741,7 @@ def augment_dataset(
                 dst_img = out_root / "images" / split / img_path.name
                 dst_lbl = out_root / "labels" / split / f"{img_path.stem}.txt"
                 if config.target_size:
-                    orig_img = Image.open(img_path).convert("RGB")
+                    orig_img = open_rgb_upright(img_path)
                     tw, th = config.target_size
                     if config.resize_mode == "letterbox":
                         orig_img, orig_labels = letterbox_image_and_labels(
@@ -746,19 +753,22 @@ def augment_dataset(
                     orig_img.save(dst_img)
                     write_label_file(dst_lbl, orig_labels)
                 else:
+                    # Untouched original: copy bytes as-is so its EXIF Orientation
+                    # still matches the original pixels. Only re-encoded/resized
+                    # images go through open_rgb_upright() (no stale orientation).
                     shutil.copy2(img_path, dst_img)
                     if lbl_path.exists():
                         shutil.copy2(lbl_path, dst_lbl)
 
             if should_aug:
-                base_img = Image.open(img_path).convert("RGB")
+                base_img = open_rgb_upright(img_path)
                 for copy_idx in range(config.copies_per_image):
                     donors: list[tuple[Image.Image, list[LabelLine]]] = []
                     if imgs:
                         for _ in range(3):
                             d_path = rng.choice(imgs)
                             d_lbl_path = label_path_for_image(source, split, d_path)
-                            donors.append((Image.open(d_path).convert("RGB"), parse_label_file(d_lbl_path)))
+                            donors.append((open_rgb_upright(d_path), parse_label_file(d_lbl_path)))
 
                     aug_img, aug_labels = apply_single_sample_augmentation(
                         base_img, labels, config, rng=rng, donors=donors

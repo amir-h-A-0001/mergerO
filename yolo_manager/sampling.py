@@ -6,6 +6,7 @@ from typing import Iterable
 from PIL import Image, ImageDraw, ImageFont
 
 from .discovery import SPLITS, iter_split_images, label_path_for_image, parse_label_file
+from .image_io import open_rgb_upright
 from .models import DatasetInfo, SampleRecord, SplitName
 
 
@@ -66,9 +67,15 @@ def render_sample_image(
     *,
     line_width: int = 3,
 ) -> Image.Image:
-    """Return an RGB PIL Image with YOLO26 boxes/polygons and labels drawn."""
-    img = Image.open(sample.image_path).convert("RGB")
-    w, h = img.size
+    """Return an upright RGB PIL Image with YOLO26 boxes/polygons and labels drawn.
+
+    EXIF orientation is applied before reading ``img.size`` so normalized label
+    coordinates are drawn against the upright image. Labels are never rewritten:
+    files authored against the raw (sideways) pixel grid will look misaligned in
+    the preview and must be fixed in the dataset itself.
+    """
+    img = open_rgb_upright(sample.image_path)
+    w, h = img.size  # post-transpose dimensions
     draw = ImageDraw.Draw(img)
     font = ImageFont.load_default()
 
