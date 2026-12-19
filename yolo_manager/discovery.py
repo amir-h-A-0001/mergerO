@@ -147,6 +147,19 @@ def get_available_datasets(datasets_root: str | Path) -> list[DatasetInfo]:
     return datasets
 
 
+def save_data_yaml(dataset: DatasetInfo) -> None:
+    """Write data.yaml using the canonical <split>/images layout."""
+    payload = {
+        "path": str(dataset.root),
+        "train": "train/images",
+        "val": "val/images",
+        "test": "test/images",
+        "names": {int(k): str(v) for k, v in sorted(dataset.names.items())},
+    }
+    with dataset.yaml_path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(payload, f, sort_keys=False)
+
+
 def get_classes(dataset: DatasetInfo) -> dict[int, str]:
     """Return {class_id: class_name} sorted by class ID."""
     return dict(sorted(dataset.names.items(), key=lambda kv: kv[0]))

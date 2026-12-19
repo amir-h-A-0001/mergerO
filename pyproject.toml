@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yolo-ds-manager"
+version = "0.1.0"
+description = "Desktop manager for merging, remapping and augmenting YOLO datasets"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "customtkinter",
+    "pillow",
+    "pyyaml",
+    "numpy",
+]
+
+[project.scripts]
+yolo-ds-manager = "yolo_manager.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["yolo_manager*"]

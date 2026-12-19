@@ -12,21 +12,14 @@ from .discovery import (
     label_path_for_image,
     load_dataset,
     parse_label_file,
+    save_data_yaml,
     write_label_file,
 )
 from .models import DatasetInfo, ProgressCallback, SplitName
 
 
 def _save_data_yaml(dataset: DatasetInfo) -> None:
-    payload = {
-        "path": str(dataset.root),
-        "train": "images/train",
-        "val": "images/val",
-        "test": "images/test",
-        "names": {int(k): str(v) for k, v in sorted(dataset.names.items())},
-    }
-    with dataset.yaml_path.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(payload, f, sort_keys=False)
+    save_data_yaml(dataset)
 
 
 def create_dataset(
@@ -37,8 +30,8 @@ def create_dataset(
     """Create a new YOLO26 dataset directory structure and data.yaml."""
     ds_root = Path(parent_dir).resolve() / name
     for split in SPLITS:
-        (ds_root / "images" / split).mkdir(parents=True, exist_ok=True)
-        (ds_root / "labels" / split).mkdir(parents=True, exist_ok=True)
+        (ds_root / split / "images").mkdir(parents=True, exist_ok=True)
+        (ds_root / split / "labels").mkdir(parents=True, exist_ok=True)
 
     if isinstance(class_names, list):
         names_dict = {i: n for i, n in enumerate(class_names)}
@@ -48,9 +41,9 @@ def create_dataset(
     yaml_path = ds_root / "data.yaml"
     payload = {
         "path": str(ds_root),
-        "train": "images/train",
-        "val": "images/val",
-        "test": "images/test",
+        "train": "train/images",
+        "val": "val/images",
+        "test": "test/images",
         "names": dict(sorted(names_dict.items())),
     }
     with yaml_path.open("w", encoding="utf-8") as f:
@@ -247,14 +240,14 @@ def change_split_distribution(
     # Stage in temp folders first so renaming never overwrites an active file
     staging_root = dataset.root / ".resplit_staging"
     for split in SPLITS:
-        (staging_root / "images" / split).mkdir(parents=True, exist_ok=True)
-        (staging_root / "labels" / split).mkdir(parents=True, exist_ok=True)
+        (staging_root / split / "images").mkdir(parents=True, exist_ok=True)
+        (staging_root / split / "labels").mkdir(parents=True, exist_ok=True)
 
     for idx, (target_split, (_, src_img, src_lbl)) in enumerate(assignments, start=1):
-        st_img = staging_root / "images" / target_split / src_img.name
+        st_img = staging_root / target_split / "images" / src_img.name
         shutil.move(str(src_img), str(st_img))
         if src_lbl.exists():
-            st_lbl = staging_root / "labels" / target_split / src_lbl.name
+            st_lbl = staging_root / target_split / "labels" / src_lbl.name
             shutil.move(str(src_lbl), str(st_lbl))
         if progress:
             progress(idx, max(1, n), f"Staging {src_img.name}")
@@ -267,9 +260,9 @@ def change_split_distribution(
         dst_img_dir.mkdir(parents=True, exist_ok=True)
         dst_lbl_dir.mkdir(parents=True, exist_ok=True)
 
-        for f in (staging_root / "images" / split).iterdir():
+        for f in (staging_root / split / "images").iterdir():
             shutil.move(str(f), str(dst_img_dir / f.name))
-        for f in (staging_root / "labels" / split).iterdir():
+        for f in (staging_root / split / "labels").iterdir():
             shutil.move(str(f), str(dst_lbl_dir / f.name))
 
     shutil.rmtree(staging_root, ignore_errors=True)

@@ -163,7 +163,7 @@ AUGMENTATION_REGISTRY: dict[str, TransformSpec] = {
     ),
     "affine": TransformSpec(
         key="affine", label="Affine (Scale / Shift / Rotate / Shear)", category="geometric",
-        description="Combined scale, translation, rotation, and shear with box transform.",
+        description="Combined scale, translation, rotation, and shear with box transform. Choose 'none' fill to keep the original background outside the warped area.",
         params=[
             ParamSpec("scale_min", "float", 0.8, "Min scale", 0.1, 2.0, 0.05),
             ParamSpec("scale_max", "float", 1.2, "Max scale", 0.2, 3.0, 0.05),
@@ -171,7 +171,10 @@ AUGMENTATION_REGISTRY: dict[str, TransformSpec] = {
             ParamSpec("translate_y", "float", 0.1, "Max vertical shift fraction", 0.0, 0.5, 0.02),
             ParamSpec("degrees", "float", 15.0, "Max rotation degrees (+/-)", 0.0, 180.0, 1.0),
             ParamSpec("shear_deg", "float", 5.0, "Max shear degrees (+/-)", 0.0, 45.0, 1.0),
-            ParamSpec("fill_color", "choice", "gray", "Border fill", choices=["gray", "black", "white"]),
+            ParamSpec(
+                "fill_color", "choice", "gray", "Border fill (none = preserve background)",
+                choices=["gray", "black", "white", "none"],
+            ),
         ],
     ),
     "perspective": TransformSpec(
@@ -285,9 +288,12 @@ AUGMENTATION_REGISTRY: dict[str, TransformSpec] = {
         ],
     ),
     "mosaic": TransformSpec(
-        key="mosaic", label="Mosaic (2x2 Grid)", category="multi_image",
-        description="Stitch 4 images into one frame with remapped YOLO boxes.",
-        params=[ParamSpec("center_jitter", "float", 0.25, "Center shift fraction", 0.0, 0.45, 0.05)],
+        key="mosaic", label="Mosaic (2x2 / 3x3 Grid)", category="multi_image",
+        description="Stitch 4 or 9 images into one frame with remapped YOLO boxes.",
+        params=[
+            ParamSpec("grid_size", "choice", "2x2", "Mosaic grid size", choices=["2x2", "3x3"]),
+            ParamSpec("center_jitter", "float", 0.25, "Center shift fraction", 0.0, 0.45, 0.05),
+        ],
     ),
     "mixup": TransformSpec(
         key="mixup", label="MixUp Blend", category="multi_image",
@@ -375,8 +381,13 @@ def _filter_boxes(
     return kept
 
 
+def _mosaic_grid_size(params: dict[str, Any]) -> int:
+    """Read the configurable mosaic grid (2x2 by default, 3x3 supported)."""
+    return 3 if str(params.get("grid_size", "2x2")).strip().startswith("3") else 2
+
+
 def _fill_rgb(mode: str, rng: random.Random) -> tuple[int, int, int]:
-    if mode == "black":
+    if mode == "black" or mode == "none":
         return (0, 0, 0)
     if mode == "white":
         return (255, 255, 255)
@@ -504,16 +515,29 @@ def apply_single_sample_augmentation(
             dy = rng.uniform(-1.0, 1.0) * float(p.get("translate_y", 0.1)) * h
             deg = rng.uniform(-1.0, 1.0) * float(p.get("degrees", 15.0))
             shear = rng.uniform(-1.0, 1.0) * float(p.get("shear_deg", 5.0))
-            fill = _fill_rgb(str(p.get("fill_color", "gray")), rng)
-            img = img.transform(
+            fill_mode = str(p.get("fill_color", "gray"))
+            preserve_bg = fill_mode in {"none", "preserve"}
+            fill = _fill_rgb(fill_mode, rng)
+            coeffs = (1.0 / scale, 0.0, -dx, 0.0, 1.0 / scale, -dy)
+            warped = img.transform(
                 (w, h),
                 Image.Transform.AFFINE,
-                (1.0 / scale, 0.0, -dx, 0.0, 1.0 / scale, -dy),
+                coeffs,
                 resample=Image.Resampling.BILINEAR,
                 fillcolor=fill,
             )
+            # A valid-pixel mask lets "none" leave the untouched background in
+            # place instead of painting undefined pixels with a flat colour.
+            valid = None
+            if preserve_bg:
+                valid = Image.new("L", (w, h), 255).transform(
+                    (w, h), Image.Transform.AFFINE, coeffs, fillcolor=0
+                )
             if deg or shear:
-                img = img.rotate(deg, resample=Image.Resampling.BILINEAR, fillcolor=fill)
+                warped = warped.rotate(deg, resample=Image.Resampling.BILINEAR, fillcolor=fill)
+                if valid is not None:
+                    valid = valid.rotate(deg, resample=Image.Resampling.NEAREST, fillcolor=0)
+            img = Image.composite(warped, img, valid) if valid is not None else warped
             cur_labels = _apply_affine_boxes(cur_labels, w, h, scale, dx, dy, deg, shear)
             cur_labels = _filter_boxes(cur_labels, w, h, config.filters, orig_areas)
         elif cfg.key == "perspective":
@@ -627,32 +651,43 @@ def apply_single_sample_augmentation(
                 else:
                     arr[y0 : y0 + ph, x0 : x0 + pw] = _fill_rgb(fill_mode, rng)
             img = Image.fromarray(arr, "RGB")
-        elif cfg.key == "mosaic" and donors and len(donors) >= 3:
-            tiles = [(img, cur_labels)] + donors[:3]
+        elif cfg.key == "mosaic" and donors and len(donors) >= _mosaic_grid_size(p) ** 2 - 1:
+            grid = _mosaic_grid_size(p)
+            tiles = [(img, cur_labels)] + donors[: grid * grid - 1]
             jitter = float(p.get("center_jitter", 0.25))
-            xc = int(w * (0.5 + rng.uniform(-jitter, jitter)))
-            yc = int(h * (0.5 + rng.uniform(-jitter, jitter)))
             canvas = Image.new("RGB", (w, h), (114, 114, 114))
-            quads = [
-                (0, 0, xc, yc),
-                (xc, 0, w, yc),
-                (0, yc, xc, h),
-                (xc, yc, w, h),
-            ]
             merged: list[LabelLine] = []
-            for (t_img, t_lbls), (qx1, qy1, qx2, qy2) in zip(tiles, quads):
-                qw, qh = max(1, qx2 - qx1), max(1, qy2 - qy1)
-                resized_t = t_img.resize((qw, qh), Image.Resampling.BILINEAR)
-                canvas.paste(resized_t, (qx1, qy1))
-                for lbl in t_lbls:
-                    if len(lbl.coords) != 4:
-                        continue
-                    bx1, by1, bx2, by2 = _bbox_to_xyxy(lbl)
-                    mx1 = (qx1 + bx1 * qw) / w
-                    my1 = (qy1 + by1 * qh) / h
-                    mx2 = (qx1 + bx2 * qw) / w
-                    my2 = (qy1 + by2 * qh) / h
-                    merged.append(_xyxy_to_label(lbl.class_id, mx1, my1, mx2, my2))
+
+            def _cuts(length: int) -> list[int]:
+                cuts = [0]
+                cell = length / max(1, grid)
+                for i in range(1, grid):
+                    cut = int(length * i / grid + rng.uniform(-jitter, jitter) * cell)
+                    lower = cuts[-1] + 1
+                    upper = max(lower, length - (grid - i))
+                    cuts.append(min(upper, max(lower, cut)))
+                cuts.append(length)
+                return cuts
+
+            xs, ys = _cuts(w), _cuts(h)
+            tile_iter = iter(tiles)
+            for row in range(grid):
+                for col in range(grid):
+                    t_img, t_lbls = next(tile_iter)
+                    qx1, qx2 = xs[col], xs[col + 1]
+                    qy1, qy2 = ys[row], ys[row + 1]
+                    qw, qh = max(1, qx2 - qx1), max(1, qy2 - qy1)
+                    resized_t = t_img.resize((qw, qh), Image.Resampling.BILINEAR)
+                    canvas.paste(resized_t, (qx1, qy1))
+                    for lbl in t_lbls:
+                        if len(lbl.coords) != 4:
+                            continue
+                        bx1, by1, bx2, by2 = _bbox_to_xyxy(lbl)
+                        mx1 = (qx1 + bx1 * qw) / w
+                        my1 = (qy1 + by1 * qh) / h
+                        mx2 = (qx1 + bx2 * qw) / w
+                        my2 = (qy1 + by2 * qh) / h
+                        merged.append(_xyxy_to_label(lbl.class_id, mx1, my1, mx2, my2))
             img = canvas
             cur_labels = _filter_boxes(merged, w, h, config.filters)
         elif cfg.key == "mixup" and donors:
@@ -706,16 +741,16 @@ def augment_dataset(
     """Create a new YOLO26 dataset with augmented copies (and optional originals)."""
     out_root = Path(output_parent_dir).resolve() / output_name
     for split in SPLITS:
-        (out_root / "images" / split).mkdir(parents=True, exist_ok=True)
-        (out_root / "labels" / split).mkdir(parents=True, exist_ok=True)
+        (out_root / split / "images").mkdir(parents=True, exist_ok=True)
+        (out_root / split / "labels").mkdir(parents=True, exist_ok=True)
 
     yaml_path = out_root / "data.yaml"
     yaml.safe_dump(
         {
             "path": str(out_root),
-            "train": "images/train",
-            "val": "images/val",
-            "test": "images/test",
+            "train": "train/images",
+            "val": "val/images",
+            "test": "test/images",
             "names": {int(k): str(v) for k, v in sorted(source.names.items())},
         },
         yaml_path.open("w", encoding="utf-8"),
@@ -724,6 +759,9 @@ def augment_dataset(
 
     rng = random.Random(config.seed)
     all_split_images = {s: iter_split_images(source.split_images[s]) for s in SPLITS}
+    if config.shuffle_order:
+        for images in all_split_images.values():
+            rng.shuffle(images)
 
     total_work = sum(len(all_split_images[s]) for s in SPLITS)
     done = 0
@@ -738,8 +776,8 @@ def augment_dataset(
             labels = parse_label_file(lbl_path)
 
             if config.keep_originals or not should_aug:
-                dst_img = out_root / "images" / split / img_path.name
-                dst_lbl = out_root / "labels" / split / f"{img_path.stem}.txt"
+                dst_img = out_root / split / "images" / img_path.name
+                dst_lbl = out_root / split / "labels" / f"{img_path.stem}.txt"
                 if config.target_size:
                     orig_img = open_rgb_upright(img_path)
                     tw, th = config.target_size
@@ -765,7 +803,7 @@ def augment_dataset(
                 for copy_idx in range(config.copies_per_image):
                     donors: list[tuple[Image.Image, list[LabelLine]]] = []
                     if imgs:
-                        for _ in range(3):
+                        for _ in range(8):  # enough donors for a 3x3 mosaic
                             d_path = rng.choice(imgs)
                             d_lbl_path = label_path_for_image(source, split, d_path)
                             donors.append((open_rgb_upright(d_path), parse_label_file(d_lbl_path)))
@@ -776,8 +814,8 @@ def augment_dataset(
                     if not aug_labels and config.filters.drop_empty_images:
                         continue
                     stem = f"{img_path.stem}_{config.output_suffix}{copy_idx}"
-                    dst_aug_img = out_root / "images" / split / f"{stem}{img_path.suffix}"
-                    dst_aug_lbl = out_root / "labels" / split / f"{stem}.txt"
+                    dst_aug_img = out_root / split / "images" / f"{stem}{img_path.suffix}"
+                    dst_aug_lbl = out_root / split / "labels" / f"{stem}.txt"
                     aug_img.save(dst_aug_img)
                     write_label_file(dst_aug_lbl, aug_labels)
 

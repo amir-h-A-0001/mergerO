@@ -21,8 +21,18 @@ datasets/
 ## Install & Run
 
 ```bash
-pip install customtkinter pillow pyyaml
+pip install -e .
 python gui_ctk.py
+# or
+python -m yolo_manager.gui
+# or, after installing the package
+yolo-ds-manager
+```
+
+Use `--datasets-root <folder>` with any launch command to open a different dataset library:
+
+```bash
+python gui_ctk.py --datasets-root ./my_datasets
 ```
 
 ## Quick Guide
