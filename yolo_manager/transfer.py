@@ -14,7 +14,15 @@ from .discovery import (
     save_data_yaml,
     write_label_file,
 )
-from .models import DatasetInfo, LabelLine, ProgressCallback, SampleRecord, SplitName
+from .models import (
+    NO_LABEL_ID,
+    DatasetInfo,
+    LabelLine,
+    ProgressCallback,
+    SampleRecord,
+    SplitName,
+    is_no_label,
+)
 
 
 @dataclass
@@ -35,6 +43,12 @@ class TransferConflict:
 
     item: TransferItem
     extra_ids: set[int]
+
+
+def transfer_destination_paths(source: DatasetInfo, item: TransferItem) -> tuple[Path, Path]:
+    """Destination image/label filenames used by :func:`execute_transfer`."""
+    image = Path(f"{source.name}_{item.split}_{item.image_path.name}")
+    return image, image.with_suffix(".txt")
 
 
 def allocate_counts(total: int, ratios: dict[SplitName, float]) -> dict[SplitName, int]:
@@ -121,11 +135,41 @@ def find_conflicts(items: list[TransferItem], mapping: dict[int, int]) -> list[T
 def _prepare_target_names(target: DatasetInfo, mapping: dict[int, int], source: DatasetInfo) -> None:
     dirty = False
     for src_id, dst_id in mapping.items():
-        if dst_id not in target.names:
-            target.names[dst_id] = source.names.get(src_id, f"class_{src_id}")
-            dirty = True
+        if is_no_label(dst_id) or dst_id in target.names:
+            continue
+        target.names[dst_id] = source.names.get(src_id, f"class_{src_id}")
+        dirty = True
     if dirty:
         save_data_yaml(target)
+
+
+def hidden_source_ids(mapping: dict[int, int] | None) -> set[int]:
+    """Source IDs whose objects are dropped by a no-label mapping."""
+    return {
+        src_id for src_id, dst_id in (mapping or {}).items()
+        if dst_id == NO_LABEL_ID
+    }
+
+
+def preview_labels(
+    labels: list[LabelLine],
+    mapping: dict[int, int] | None,
+    *,
+    classes: set[int] | None = None,
+) -> list[LabelLine]:
+    """Map labels for a preview while omitting anything sent to no-label."""
+    active = classes
+    if active is None and mapping:
+        active = set(mapping)
+    out: list[LabelLine] = []
+    for lbl in labels:
+        dst_id = (mapping or {}).get(lbl.class_id, lbl.class_id)
+        if is_no_label(dst_id):
+            continue
+        if active is not None and lbl.class_id not in active and dst_id not in active:
+            continue
+        out.append(LabelLine(dst_id, list(lbl.coords)))
+    return out
 
 
 def resolved_labels(
@@ -135,16 +179,27 @@ def resolved_labels(
     strip_unselected: bool,
     overrides: dict[Path, list[LabelLine]] | None = None,
 ) -> list[LabelLine]:
-    """Apply mapping/stripping, or use a user-reviewed label override."""
+    """Apply mapping/stripping, or use a user-reviewed label override.
+
+    Labels mapped to :data:`NO_LABEL_ID` are dropped even when
+    ``strip_unselected`` is False. Reviewed overrides are filtered too, so the
+    no-label choice can never leak a negative class ID into a label file.
+    """
     override = (overrides or {}).get(item.image_path.resolve())
     if override is not None:
-        return [LabelLine(lbl.class_id, list(lbl.coords)) for lbl in override]
+        return [
+            LabelLine(lbl.class_id, list(lbl.coords))
+            for lbl in override
+            if not is_no_label(lbl.class_id)
+        ]
 
     out: list[LabelLine] = []
     for lbl in item.labels:
         if lbl.class_id in mapping:
-            out.append(LabelLine(mapping[lbl.class_id], list(lbl.coords)))
-        elif not strip_unselected:
+            dst_id = mapping[lbl.class_id]
+            if not is_no_label(dst_id):
+                out.append(LabelLine(dst_id, list(lbl.coords)))
+        elif not strip_unselected and not is_no_label(lbl.class_id):
             out.append(LabelLine(lbl.class_id, list(lbl.coords)))
     return out
 
@@ -171,8 +226,9 @@ def execute_transfer(
     for idx, item in enumerate(items, start=1):
         dst_img_dir = target.split_images[item.target_split]
         dst_lbl_dir = target.split_labels[item.target_split]
-        dst_img = dst_img_dir / f"{source.name}_{item.split}_{item.image_path.name}"
-        dst_lbl = dst_lbl_dir / f"{dst_img.stem}.txt"
+        image_name, label_name = transfer_destination_paths(source, item)
+        dst_img = dst_img_dir / image_name
+        dst_lbl = dst_lbl_dir / label_name
 
         if move and item.image_path.exists():
             shutil.move(str(item.image_path), str(dst_img))
@@ -197,27 +253,38 @@ def transfer_single_sample(
     src_class_id: int,
     target_class_id: int,
     *,
+    mapping: dict[int, int] | None = None,
     move: bool = True,
     strip_unselected: bool = True,
     overrides: dict[Path, list[LabelLine]] | None = None,
     target_split: SplitName = "train",
     progress: ProgressCallback | None = None,
 ) -> dict[SplitName, int]:
-    """Transfer the currently inspected sample to a chosen target class."""
-    mapping = {src_class_id: target_class_id}
+    """Transfer the inspected sample, reusing every configured class mapping.
+
+    ``src_class_id``/``target_class_id`` are the dialog's chosen (or overridden)
+    pair. Other classes already present in the sample are remapped with the
+    active mapper state so a multi-class image keeps all of its mapped labels.
+    """
+    effective = {
+        src_id: dst_id
+        for src_id, dst_id in (mapping or {}).items()
+        if src_id in sample.class_ids
+    }
+    effective[src_class_id] = target_class_id
     item = TransferItem(
         split=sample.split,
         image_path=sample.image_path,
         label_path=sample.label_path,
         labels=list(sample.labels),
-        selected_ids={src_class_id},
+        selected_ids=set(effective),
         target_split=target_split,
     )
     return execute_transfer(
         source,
         target,
         [item],
-        mapping,
+        effective,
         move=move,
         strip_unselected=strip_unselected,
         overrides=overrides,
@@ -226,17 +293,23 @@ def transfer_single_sample(
 
 
 def build_single_conflict(
-    sample: SampleRecord, src_class_id: int
+    sample: SampleRecord,
+    src_class_id: int,
+    *,
+    mapping: dict[int, int] | None = None,
 ) -> TransferConflict:
-    """Conflict view for the single-sample move action."""
+    """Conflict view for a single move, honouring the active class mapping."""
+    effective = {src_id: dst_id for src_id, dst_id in (mapping or {}).items()
+                 if src_id in sample.class_ids}
+    effective[src_class_id] = mapping.get(src_class_id, src_class_id) if mapping else src_class_id
     item = TransferItem(
         split=sample.split,
         image_path=sample.image_path,
         label_path=sample.label_path,
         labels=list(sample.labels),
-        selected_ids={src_class_id},
+        selected_ids=set(effective),
     )
-    extra = {lbl.class_id for lbl in item.labels if lbl.class_id != src_class_id}
+    extra = {lbl.class_id for lbl in item.labels if lbl.class_id not in effective}
     return TransferConflict(item=item, extra_ids=extra)
 
 

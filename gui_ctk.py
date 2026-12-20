@@ -15,7 +15,19 @@ from yolo_manager.augmentation import (
     get_preset_config,
 )
 from yolo_manager.discovery import SPLITS
-from yolo_manager.models import DatasetInfo, LabelLine, SampleRecord, SplitName
+from yolo_manager.models import (
+    NO_LABEL_ID,
+    NO_LABEL_NAME,
+    NO_LABEL_OPTION,
+    DatasetInfo,
+    LabelLine,
+    SampleRecord,
+    SplitName,
+    class_choices,
+    format_class_choice,
+    is_no_label,
+    parse_class_choice,
+)
 from yolo_manager.transfer import (
     TransferConflict,
     allocate_counts,
@@ -41,6 +53,7 @@ from yolo_manager.gui import (
     ClassTransferMapperCanvas,
     ConflictChoiceDialog,
     ConflictReviewDialog,
+    DownsampleDialog,
     ExportAugmentWindow,
     MoveSampleDialog,
     SplitRatioBar,
@@ -70,6 +83,13 @@ __all__ = [
     "LabelLine",
     "SampleRecord",
     "SplitName",
+    "NO_LABEL_ID",
+    "NO_LABEL_NAME",
+    "NO_LABEL_OPTION",
+    "is_no_label",
+    "parse_class_choice",
+    "format_class_choice",
+    "class_choices",
     "TransferConflict",
     "build_single_conflict",
     "build_transfer_items",
@@ -90,6 +110,7 @@ __all__ = [
     "ConflictChoiceDialog",
     "ConflictReviewDialog",
     "MoveSampleDialog",
+    "DownsampleDialog",
     "StatCard",
     "SplitRatioBar",
     "transfer_with_mapping_ratios",

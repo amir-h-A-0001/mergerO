@@ -4,7 +4,12 @@ import math
 import random
 import shutil
 from pathlib import Path
+from typing import TYPE_CHECKING
+
 import yaml
+
+if TYPE_CHECKING:
+    from .sampling import DownsampleOptions, DownsamplePlan, DownsampleResult
 
 from .discovery import (
     SPLITS,
@@ -271,3 +276,42 @@ def change_split_distribution(
         "val": n_val,
         "test": n - n_train - n_val,
     }
+
+
+# ---------------------------------------------------------------------------
+# Down-sampling wrappers (implemented in :mod:`yolo_manager.sampling`)
+# ---------------------------------------------------------------------------
+
+def plan_dataset_downsample(
+    dataset: DatasetInfo, options: "DownsampleOptions",
+) -> "DownsamplePlan":
+    """Convenience wrapper around :func:`yolo_manager.sampling.plan_downsample`."""
+    from .sampling import plan_downsample
+
+    return plan_downsample(dataset, options)
+
+
+def apply_dataset_downsample(
+    dataset: DatasetInfo,
+    plan: "DownsamplePlan",
+    *,
+    progress: ProgressCallback | None = None,
+) -> "DownsampleResult":
+    """Delete the planned image/label pairs from ``dataset`` in place."""
+    from .sampling import apply_downsample_in_place
+
+    return apply_downsample_in_place(dataset, plan, progress=progress)
+
+
+def export_dataset_downsample(
+    dataset: DatasetInfo,
+    plan: "DownsamplePlan",
+    parent_dir: str | Path,
+    name: str,
+    *,
+    progress: ProgressCallback | None = None,
+) -> tuple[DatasetInfo, "DownsampleResult"]:
+    """Export the kept pairs into a new canonical dataset folder."""
+    from .sampling import export_downsampled_dataset
+
+    return export_downsampled_dataset(dataset, plan, parent_dir, name, progress=progress)

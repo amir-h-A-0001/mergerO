@@ -7,6 +7,15 @@ from typing import Any, Callable
 
 import customtkinter as ctk
 
+from yolo_manager.models import (
+    NO_LABEL_ID,
+    NO_LABEL_OPTION,
+    class_choices,
+    format_class_choice,
+    is_no_label,
+    parse_class_choice,
+)
+
 from .theme import (
     BLUE_BORDER,
     BLUE_SOFT,
@@ -30,7 +39,78 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         for col, (weight, minsize) in enumerate(cls.COL_SPECS):
             container.grid_columnconfigure(col, weight=weight, minsize=minsize)
 
-    def __init__(self, master: tk.Misc, on_change: Callable[[], None] | None = None) -> None:
+    MIN_GRAPH_WEIGHT = 28
+    MIN_CONTROLS_WEIGHT = 30
+
+    @classmethod
+    def _clamp_ratio(cls, ratio: float) -> float:
+        low = cls.MIN_GRAPH_WEIGHT / 100.0
+        high = 1.0 - cls.MIN_CONTROLS_WEIGHT / 100.0
+        try:
+            return min(high, max(low, float(ratio)))
+        except (TypeError, ValueError):
+            return 0.56
+
+    def _apply_split_weights(self) -> None:
+        graph_w = max(1, int(round(self._split_ratio * 100)))
+        self.grid_rowconfigure(1, weight=graph_w)
+        self.grid_rowconfigure(3, weight=max(1, 100 - graph_w))
+
+    def set_split_ratio(self, ratio: float, *, notify: bool = True) -> None:
+        """Persist a clamped pane ratio without touching mapping state."""
+        value = self._clamp_ratio(ratio)
+        if abs(value - self._split_ratio) < 0.001:
+            return
+        self._split_ratio = value
+        self._apply_split_weights()
+        if notify:
+            for sibling in self.siblings:
+                if sibling is not self:
+                    sibling.set_split_ratio(value, notify=False)
+            if self.on_split_change is not None:
+                self.on_split_change(value)
+
+    def get_split_ratio(self) -> float:
+        return self._split_ratio
+
+    def _on_sash_press(self, event: tk.Event) -> None:
+        self._sash_drag = {
+            "y": float(event.y),
+            "top": float(self.graph_holder.winfo_height()),
+            "bottom": float(self.controls_holder.winfo_height()),
+        }
+
+    def _on_sash_motion(self, event: tk.Event) -> None:
+        if not self._sash_drag:
+            return
+        total = self._sash_drag["top"] + self._sash_drag["bottom"]
+        if total <= 0:
+            return
+        delta = float(event.y) - self._sash_drag["y"]
+        wanted = self._sash_drag["top"] + delta
+        min_top = total * (self.MIN_GRAPH_WEIGHT / 100.0)
+        max_top = total * (1.0 - self.MIN_CONTROLS_WEIGHT / 100.0)
+        self.set_split_ratio(min(max(wanted, min_top), max_top) / total)
+
+    def _on_sash_release(self, _event: tk.Event) -> None:
+        self._sash_drag = None
+
+    def _set_hint(self, text: str) -> None:
+        """Update helper text without changing any widget geometry."""
+        self._hint.set(text)
+
+    def get_mapping(self) -> dict[int, int]:
+        """Return all configured source -> target mappings, including unchecked rows."""
+        return dict(self.mapping)
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        on_change: Callable[[], None] | None = None,
+        *,
+        split_ratio: float = 0.56,
+        on_split_change: Callable[[float], None] | None = None,
+    ) -> None:
         super().__init__(master)
         self.on_change = on_change
 
@@ -48,21 +128,36 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         self.siblings: list[ClassTransferMapperCanvas] = []
         self._syncing = False
 
-        guide = ctk.CTkFrame(self, fg_color=BLUE_SOFT, corner_radius=6)
-        guide.pack(fill="x", padx=8, pady=(8, 4))
+        self.grid_columnconfigure(0, weight=1)
+        self._split_ratio = self._clamp_ratio(split_ratio)
+        self.on_split_change = on_split_change
+        self._sash_drag: dict[str, float] | None = None
+
+        # Fixed grid rows plus non-propagating holders keep the two panes at
+        # their chosen size when edges/badges/labels change.
+        self._apply_split_weights()
+        self.grid_rowconfigure(1, minsize=150)
+        self.grid_rowconfigure(3, minsize=185)
+
+        guide = ctk.CTkFrame(self, fg_color=BLUE_SOFT, corner_radius=6, height=48)
+        guide.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        guide.grid_propagate(False)
         guide.grid_columnconfigure(0, weight=1)
+        self._hint = tk.StringVar(
+            value="Check classes • Click a left node then a target/no-label node to rewire edges."
+        )
         self.guide_label = tip(
             ctk.CTkLabel(
                 guide,
-                text="Check classes to include • Click a left node then a right node to rewire edges.",
+                textvariable=self._hint,
                 font=ctk.CTkFont(size=11),
                 text_color=TEXT_MUTED,
-                wraplength=360,
+                wraplength=460,
                 justify="left",
             ),
-            "Include a class to transfer it. Click a source node, then a target node to rewire its edge.",
+            "Include a class to transfer it. Click a source node, then a target or no-label node to rewire its edge.",
         )
-        self.guide_label.grid(row=0, column=0, sticky="w", padx=8, pady=(5, 0))
+        self.guide_label.grid(row=0, column=0, sticky="w", padx=8, pady=13)
         self.filter_entry = tip(
             ctk.CTkEntry(
                 guide, width=150, height=26, placeholder_text="Filter classes…",
@@ -70,13 +165,19 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             ),
             "Filter classes by ID or name. Works in the main window and the pop-out studio.",
         )
-        self.filter_entry.grid(row=0, column=1, sticky="e", padx=(4, 8), pady=(5, 0))
+        self.filter_entry.grid(row=0, column=1, sticky="e", padx=(4, 8), pady=11)
         self.filter_entry.bind("<KeyRelease>", lambda _e: self.set_filter(self.filter_entry.get()))
+
+        self.graph_holder = ctk.CTkFrame(self, fg_color="transparent")
+        self.graph_holder.grid(row=1, column=0, sticky="nsew", padx=8)
+        self.graph_holder.grid_propagate(False)
+        self.graph_holder.grid_columnconfigure(0, weight=1)
+        self.graph_holder.grid_rowconfigure(0, weight=1)
 
         # Graph canvas gets its own scroll region so large class sets never
         # squash/overlap the source and target nodes.
-        canvas_box = ctk.CTkFrame(self, fg_color="transparent")
-        canvas_box.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        canvas_box = ctk.CTkFrame(self.graph_holder, fg_color="transparent")
+        canvas_box.grid(row=0, column=0, sticky="nsew")
         canvas_box.grid_rowconfigure(0, weight=1)
         canvas_box.grid_columnconfigure(0, weight=1)
         self.canvas_scrollbar = ctk.CTkScrollbar(canvas_box, orientation="vertical")
@@ -91,16 +192,35 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         )
         self.canvas_scrollbar.configure(command=self.canvas.yview)
         self.canvas.grid(row=0, column=0, sticky="nsew")
-        tip(self.canvas, "Scroll to browse all classes. Click a source node, then a target node to remap it.")
+        tip(self.canvas, "Scroll to browse all classes. Click a source node, then a target or no-label node to remap it.")
         self.canvas.bind("<Configure>", lambda _e: self.redraw())
         self.canvas.bind("<Button-1>", self._on_canvas_click)
         self.canvas.bind("<MouseWheel>", self._on_canvas_wheel)
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
 
+        self.sash = tip(
+            ctk.CTkFrame(
+                self, height=9, corner_radius=4, fg_color=BLUE_BORDER,
+                cursor="sb_v_double_arrow",
+            ),
+            "Drag this divider to resize the graph and class rows. Panes never shrink below a usable minimum.",
+        )
+        self.sash.grid(row=2, column=0, sticky="ew", padx=12, pady=4)
+        self.sash.bind("<ButtonPress-1>", self._on_sash_press)
+        self.sash.bind("<B1-Motion>", self._on_sash_motion)
+        self.sash.bind("<ButtonRelease-1>", self._on_sash_release)
+
+        self.controls_holder = ctk.CTkFrame(self, fg_color="transparent")
+        self.controls_holder.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.controls_holder.grid_propagate(False)
+        self.controls_holder.grid_columnconfigure(0, weight=1)
+        self.controls_holder.grid_rowconfigure(0, weight=0)
+        self.controls_holder.grid_rowconfigure(1, weight=1)
+
         # Column header row directly above the mapping selection list.
-        header = ctk.CTkFrame(self, fg_color=BLUE_SOFT, corner_radius=6)
-        header.pack(fill="x", padx=8, pady=(0, 3))
+        header = ctk.CTkFrame(self.controls_holder, fg_color=BLUE_SOFT, corner_radius=6)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 3))
         self._configure_columns(header)
         for col, (text, explanation) in enumerate((
             ("Include / Source", "Check a source class to include it in the transfer."),
@@ -114,8 +234,8 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
                 explanation,
             ).grid(row=0, column=col, sticky=("e" if col >= 3 else "w"), padx=(8 if col == 0 else 2, 8), pady=4)
 
-        self.controls_frame = ctk.CTkScrollableFrame(self, height=190)
-        self.controls_frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.controls_frame = ctk.CTkScrollableFrame(self.controls_holder, height=190)
+        self.controls_frame.grid(row=1, column=0, sticky="nsew")
         tip(self.controls_frame, "Scrollable class rows: include, target class, sample count and All.")
 
     def set_classes(
@@ -160,6 +280,7 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             "counts": dict(self.counts_per_class),
             "available": dict(self.available_counts),
             "filter": self._filter_text,
+            "split": self._split_ratio,
         }
 
     def apply_snapshot(self, snap: dict[str, Any]) -> None:
@@ -173,6 +294,7 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             self.mapping = dict(snap.get("mapping", {}))
             self.counts_per_class = dict(snap.get("counts", {}))
             self._filter_text = str(snap.get("filter", ""))
+            self.set_split_ratio(snap.get("split", self._split_ratio), notify=False)
             for src_id in self.src_classes:
                 if src_id not in self.included_vars:
                     self.included_vars[src_id] = tk.BooleanVar(value=False)
@@ -232,9 +354,9 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             return
         self.included_vars[src_id].set(True)
         self.counts_per_class[src_id] = max(0, int(self.available_counts.get(src_id, 0)))
-        self.guide_label.configure(
-            text=f"Class {src_id}:{self.src_classes[src_id]} — all "
-                 f"{self.counts_per_class[src_id]} available samples selected."
+        self._set_hint(
+            f"Class {src_id}:{self.src_classes[src_id]} — all "
+            f"{self.counts_per_class[src_id]} available samples selected."
         )
         self._rebuild_controls()
         self.redraw()
@@ -255,9 +377,7 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         for child in self.controls_frame.winfo_children():
             child.destroy()
 
-        dst_options = [f"{k}: {v}" for k, v in self.dst_classes.items()]
-        if not dst_options:
-            dst_options = ["0: class_0"]
+        dst_options = class_choices(self.dst_classes)
 
         visible = [
             (src_id, src_name)
@@ -304,7 +424,7 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             edge_box.grid(row=0, column=1, sticky="w", padx=2)
 
             dst_id = self.mapping[src_id]
-            dst_label = f"{dst_id}: {_short(self.dst_classes.get(dst_id, f'class_{dst_id}'))}"
+            dst_label = _short(format_class_choice(dst_id, self.dst_classes), 18)
             combo = tip(
                 ctk.CTkComboBox(
                     row,
@@ -314,7 +434,7 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
                     font=ctk.CTkFont(size=11),
                     command=lambda choice, s_id=src_id: self._on_combo_change(s_id, choice),
                 ),
-                f"Target class for source {src_id}. Choose a destination ID/name.",
+                f"Target for source {src_id}. Choose a destination ID/name or no-label to drop its objects.",
             )
             combo.set(dst_label)
             combo.grid(row=0, column=2, sticky="ew", padx=3)
@@ -340,9 +460,8 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             ).grid(row=0, column=4, sticky="e", padx=(2, 6))
 
     def _on_combo_change(self, src_id: int, choice: str) -> None:
-        try:
-            dst_id = int(choice.split(":", 1)[0].strip())
-        except ValueError:
+        dst_id = parse_class_choice(choice)
+        if dst_id is None:
             return
         self.mapping[src_id] = dst_id
         self.redraw()
@@ -375,17 +494,20 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             if best_id is not None:
                 self._active_src_id = best_id
                 self.included_vars[best_id].set(True)
-                self.guide_label.configure(
-                    text=f"Selected source {best_id}:{self.src_classes[best_id]} — now click a target class on the right."
+                self._set_hint(
+                    f"Selected source {best_id}:{self.src_classes[best_id]} — click a target or no-label node."
                 )
                 self.redraw()
+                self._broadcast()
+                if self.on_change:
+                    self.on_change()
         elif x >= width * 0.64 and self._active_src_id is not None:
             best_dst = self._nearest_node(self._dst_y, y)
             if best_dst is not None:
                 self.mapping[self._active_src_id] = best_dst
                 self._active_src_id = None
-                self.guide_label.configure(
-                    text="Guide: Check classes to include • Click a left node then a right node (or pick below) to rewire edges."
+                self._set_hint(
+                    "Check classes • Click a left node then a target/no-label node to rewire edges."
                 )
                 self._rebuild_controls()
                 self.redraw()
@@ -410,7 +532,9 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         h = max(150, self.canvas.winfo_height())
 
         src_ids = list(self.src_classes.keys())
-        dst_ids = sorted(set(self.dst_classes.keys()) | set(self.mapping.values()))
+        dst_ids = sorted(
+            (set(self.dst_classes) | set(self.mapping.values())) - {NO_LABEL_ID}
+        ) + [NO_LABEL_ID]
         if not src_ids:
             self.canvas.create_text(w / 2, h / 2, text="Select a source dataset", fill="#9aa5b1")
             return
@@ -458,7 +582,8 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         for i, dst_id in enumerate(dst_ids):
             y = 10 + (i + 0.5) * dst_step
             self._dst_y[dst_id] = y
-            color = class_color_hex(dst_id)
+            dropped = is_no_label(dst_id)
+            color = "#6b7280" if dropped else class_color_hex(dst_id)
             self.canvas.create_rectangle(
                 dst_x, y - 12, dst_x + dst_box_w, y + 12,
                 fill="#1f242e", outline=color, width=1,
@@ -467,9 +592,10 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
                 dst_x - 5, y - 5, dst_x + 5, y + 5,
                 fill=color, outline="#14171d",
             )
+            label = NO_LABEL_OPTION if dropped else f"{dst_id}:{self.dst_classes.get(dst_id, f'class_{dst_id}')}"
             self.canvas.create_text(
-                dst_x + 7, y, text=f"{dst_id}:{self.dst_classes.get(dst_id, f'class_{dst_id}')}",
-                anchor="w", fill="#e6edf3", font=("TkDefaultFont", 9),
+                dst_x + 7, y, text=label,
+                anchor="w", fill="#cbd5e1" if dropped else "#e6edf3", font=("TkDefaultFont", 9),
             )
 
         for src_id in src_ids:
@@ -487,5 +613,6 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             self.canvas.create_line(
                 x0, y0, x0 + ctrl_dx, y0, x1 - ctrl_dx, y1, x1, y1,
                 smooth=True, splinesteps=24, fill=color, width=3,
+                dash=(5, 3) if is_no_label(dst_id) else (),
             )
 

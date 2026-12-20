@@ -7,6 +7,48 @@ from typing import Callable, Literal
 SplitName = Literal["train", "val", "test"]
 ProgressCallback = Callable[[int, int, str], None]
 
+# YOLO class IDs are non-negative, so -1 is a safe sentinel for "no label".
+NO_LABEL_ID = -1
+NO_LABEL_NAME = "no-label"
+NO_LABEL_OPTION = f"{NO_LABEL_ID}: {NO_LABEL_NAME}"
+
+
+def is_no_label(class_id: int | None) -> bool:
+    """Return True for the no-label sentinel, including a missing target."""
+    return class_id is None or class_id == NO_LABEL_ID
+
+
+def parse_class_choice(text: object) -> int | None:
+    """Parse a combo choice such as ``"2: car"`` or the no-label option."""
+    if text is None:
+        return None
+    value = str(text).strip()
+    if not value:
+        return None
+    if value.casefold() in {NO_LABEL_NAME.casefold(), "no label", "remove"}:
+        return NO_LABEL_ID
+    try:
+        return int(value.split(":", 1)[0].strip())
+    except ValueError:
+        return None
+
+
+def format_class_choice(class_id: int, names: dict[int, str] | None = None) -> str:
+    """Render a class ID for a combo box, including the no-label sentinel."""
+    if is_no_label(class_id):
+        return NO_LABEL_OPTION
+    name = (names or {}).get(class_id, f"class_{class_id}")
+    return f"{class_id}: {name}"
+
+
+def class_choices(names: dict[int, str]) -> list[str]:
+    """All valid target choices plus the no-label option."""
+    return [
+        format_class_choice(class_id, names)
+        for class_id in sorted(names)
+        if class_id != NO_LABEL_ID
+    ] + [NO_LABEL_OPTION]
+
 
 @dataclass
 class LabelLine:

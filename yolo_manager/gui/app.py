@@ -3,6 +3,7 @@ from __future__ import annotations
 """Main YOLO26 Dataset Manager application window."""
 
 import argparse
+import json
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -11,8 +12,10 @@ import customtkinter as ctk
 from PIL import Image, ImageTk
 
 from yolo_manager import (
+    apply_dataset_downsample,
     change_split_distribution,
     create_dataset,
+    export_dataset_downsample,
     get_available_datasets,
     get_classes,
     get_dataset_stats,
@@ -31,11 +34,19 @@ from yolo_manager.transfer import (
     build_single_conflict,
     build_transfer_items,
     find_conflicts,
+    hidden_source_ids,
     normalize_ratios,
     transfer_single_sample,
 )
+from yolo_manager.undo import (
+    UndoJournal,
+    make_undo_entry,
+    single_sample_touched_paths,
+    snapshot_paths,
+    transfer_touched_paths,
+)
 
-from .dialogs import ConflictChoiceDialog, ConflictReviewDialog, MoveSampleDialog
+from .dialogs import ConflictChoiceDialog, ConflictReviewDialog, DownsampleDialog, MoveSampleDialog
 from .export_window import AugmentationWindowOptions, ExportAugmentWindow
 from .helpers import _write_yaml_names, transfer_with_mapping_ratios
 from .mapper import ClassTransferMapperCanvas
@@ -48,6 +59,7 @@ from .theme import (
     CANVAS_BG,
     SURFACE,
     TEXT_MUTED,
+    ToolTip,
     tip,
 )
 from .widgets import SplitRatioBar, StatCard
@@ -82,8 +94,146 @@ class Yolo26ManagerApp(ctk.CTk):
         self._mapper_toggle: ctk.CTkButton | None = None
         self._right_panel: ctk.CTkFrame | None = None
 
+        # Bounded undo stack for recent single-sample and batch mutations.
+        self.undo_journal = UndoJournal(maxlen=25)
+        self._mapper_split_ratio = self._load_ui_state()
+        self._toast_after: str | None = None
+
         self._build_layout()
+        self._refresh_undo_state()
+        self.bind("<Control-z>", self._on_ctrl_z)
+        self.bind("<Control-Z>", self._on_ctrl_z)
         self.refresh_datasets()
+
+    # --- persisted UI state / status / undo --------------------------------
+    @staticmethod
+    def _ui_state_path() -> Path:
+        return Path.home() / ".yolo26-manager" / "ui_state.json"
+
+    def _load_ui_state(self) -> float:
+        try:
+            data = json.loads(self._ui_state_path().read_text(encoding="utf-8"))
+            return float(data.get("mapper_split_ratio", 0.56))
+        except (OSError, ValueError, TypeError):
+            return 0.56
+
+    def _save_ui_state(self) -> None:
+        try:
+            path = self._ui_state_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps({"mapper_split_ratio": self._mapper_split_ratio}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _on_mapper_split_change(self, ratio: float) -> None:
+        self._mapper_split_ratio = ratio
+        self._save_ui_state()
+
+    def set_status(self, current: int, total: int, message: str) -> None:
+        def _update() -> None:
+            self.status_label.configure(text=message)
+            self.progress_bar.set(min(1.0, max(0.0, current / max(1, total))))
+        self.after(0, _update)
+
+    def show_toast(self, message: str, *, kind: str = "info", duration_ms: int = 3600) -> None:
+        """Transient status toast; any previous toast is cleared first."""
+        def _show() -> None:
+            if self._toast_after is not None:
+                self.after_cancel(self._toast_after)
+            self._toast_after = None
+            color = {
+                "success": "#22c55e",
+                "error": "#ef4444",
+                "info": BLUE_PRIMARY,
+            }.get(kind, BLUE_PRIMARY)
+            self.toast_label.configure(text=message, text_color=color)
+            self.toast_label.grid(row=0, column=3, padx=(6, 10), pady=6)
+            self._toast_after = self.after(duration_ms, self._clear_toast)
+            self.set_status(1, 1, message)
+        self.after(0, _show)
+
+    def _clear_toast(self) -> None:
+        self._toast_after = None
+        self.toast_label.configure(text="")
+        self.toast_label.grid_forget()
+
+    def _record_undo(
+        self,
+        kind: str,
+        label: str,
+        paths: list[Path],
+        before: dict,
+        metadata: dict | None = None,
+    ) -> None:
+        """Snapshot post-operation state and push a reversible journal entry."""
+        after = snapshot_paths(paths)
+        changed = any(
+            before.get(p) != after.get(p) for p in paths
+        )
+        if not changed:
+            return
+        self.undo_journal.push(
+            make_undo_entry(kind, label, before, after, metadata=metadata)
+        )
+        self._refresh_undo_state()
+
+    def _refresh_undo_state(self) -> None:
+        if not hasattr(self, "undo_button"):
+            return
+        entry = self.undo_journal.peek()
+        conflicts = self.undo_journal.conflicts() if entry else []
+        if entry is None:
+            text, state = "Undo", "disabled"
+            detail = "No recent reversible operation."
+        elif conflicts:
+            text, state = f"Undo: {entry.label}", "disabled"
+            detail = "Files changed on disk since this operation — undo disabled."
+        else:
+            text, state = f"Undo: {entry.label}", "normal"
+            detail = f"Undo {entry.label} (Ctrl+Z). {self.undo_journal.depth} operations queued."
+        self.undo_button.configure(text=text[:38], state=state)
+        self._undo_tooltip.text = detail
+
+    def _on_ctrl_z(self, _event: tk.Event) -> str:
+        focused = self.focus_get()
+        if isinstance(
+            focused,
+            (tk.Entry, tk.Text, ctk.CTkEntry, ctk.CTkTextbox, ctk.CTkComboBox),
+        ):
+            return ""
+        self.undo_last()
+        return "break"
+
+    def undo_last(self) -> None:
+        self._refresh_undo_state()
+        entry = self.undo_journal.peek()
+        if entry is None:
+            self.show_toast("Nothing to undo.", kind="info")
+            return
+        if self.undo_journal.conflicts():
+            self._refresh_undo_state()
+            messagebox.showwarning(
+                "Undo Unavailable",
+                "Files changed on disk since this operation, so undo would overwrite newer edits.",
+                parent=self,
+            )
+            return
+        try:
+            undone = self.undo_journal.undo()
+        except Exception as exc:
+            messagebox.showerror("Undo Failed", str(exc), parent=self)
+            return
+        self.refresh_datasets()
+        self._refresh_undo_state()
+        self.show_toast(f"Undone: {undone.label}", kind="success")
+
+    def refresh_after_mutation(self, message: str, *, kind: str = "success") -> None:
+        self.refresh_datasets()
+        self._refresh_undo_state()
+        self.show_toast(message, kind=kind)
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=0, minsize=235)
@@ -410,14 +560,19 @@ class Yolo26ManagerApp(ctk.CTk):
         tip(ctk.CTkLabel(ratio_row, text="te", font=ctk.CTkFont(size=11)), "Test.").pack(side="left")
 
         self._right_panel = right
-        self.mapper = ClassTransferMapperCanvas(right)
+        self.mapper = ClassTransferMapperCanvas(
+            right,
+            on_change=self._on_mapper_state_change,
+            split_ratio=self._mapper_split_ratio,
+            on_split_change=self._on_mapper_split_change,
+        )
         self.mapper.grid(row=5, column=0, sticky="nsew", padx=8, pady=6)
 
-        # Aligned lower-right action area: transfer / mapper pop-out / export
+        # Aligned lower-right action area: transfer / mapping / down-sample / export
         export_row = ctk.CTkFrame(right, fg_color="transparent")
         export_row.grid(row=6, column=0, sticky="ew", padx=12, pady=(2, 12))
-        export_row.grid_columnconfigure(0, weight=1)
-        export_row.grid_columnconfigure(1, weight=1)
+        for col in range(3):
+            export_row.grid_columnconfigure(col, weight=1)
         export_row.grid_rowconfigure(0, weight=1)
         export_row.grid_rowconfigure(1, weight=1)
 
@@ -427,7 +582,7 @@ class Yolo26ManagerApp(ctk.CTk):
                 fg_color=BLUE_PRIMARY, hover_color=BLUE_HOVER, command=self.run_mapped_transfer,
             ),
             "Transfer all checked classes using the split ratios above.",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        ).grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
 
         self._mapper_toggle = tip(
             ctk.CTkButton(
@@ -440,26 +595,47 @@ class Yolo26ManagerApp(ctk.CTk):
         self._mapper_toggle.grid(row=1, column=0, sticky="ew", padx=(0, 4))
         tip(
             ctk.CTkButton(
+                export_row, text="Down-sample...", height=32,
+                fg_color=BLUE_SOFT, hover_color=BLUE_SOFT_HOVER,
+                command=self.open_downsample_dialog,
+            ),
+            "Cap images per class, per split or globally with a deterministic seed.",
+        ).grid(row=1, column=1, sticky="ew", padx=4)
+        tip(
+            ctk.CTkButton(
                 export_row, text="Export...", height=32,
                 fg_color=BLUE_PRIMARY, hover_color=BLUE_HOVER,
                 command=self.open_export_augment_window,
             ),
             "Export the active dataset with optional augmentation.",
-        ).grid(row=1, column=1, sticky="ew", padx=(4, 0))
+        ).grid(row=1, column=2, sticky="ew", padx=(4, 0))
 
-        # BOTTOM: Progress & status
+        # BOTTOM: Undo, progress, status and transient toast
         status = ctk.CTkFrame(self)
         status.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 8))
-        status.grid_columnconfigure(1, weight=1)
+        status.grid_columnconfigure(2, weight=1)
+        self.undo_button = ctk.CTkButton(
+            status, text="Undo", width=170, state="disabled",
+            fg_color=BLUE_SOFT, hover_color=BLUE_SOFT_HOVER,
+            command=self.undo_last,
+        )
+        self.undo_button.grid(row=0, column=0, padx=(8, 6), pady=6)
+        self._undo_tooltip = ToolTip(self.undo_button, "No recent reversible operation.")
         self.status_label = ctk.CTkLabel(status, text="Ready")
-        self.status_label.grid(row=0, column=0, padx=10, pady=6)
+        self.status_label.grid(row=0, column=1, padx=(4, 8), pady=6, sticky="w")
         self.progress_bar = ctk.CTkProgressBar(status)
         self.progress_bar.set(0)
-        self.progress_bar.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=6)
+        self.progress_bar.grid(row=0, column=2, sticky="ew", padx=(0, 10), pady=6)
+        self.toast_label = ctk.CTkLabel(status, text="", font=ctk.CTkFont(size=11, weight="bold"))
 
     def active_mapper(self) -> ClassTransferMapperCanvas:
         """Return whichever mapper (main or pop-out) owns the active state."""
         return self._pop_mapper if self._pop_mapper is not None else self.mapper
+
+    def _on_mapper_state_change(self) -> None:
+        """Keep the inspector preview in sync with live mapping edits."""
+        if self.current_ds and self.samples_pool:
+            self.render_current_sample()
 
     def toggle_mapper_window(self) -> None:
         if self._mapper_window is not None and self._mapper_window.winfo_exists():
@@ -474,7 +650,12 @@ class Yolo26ManagerApp(ctk.CTk):
         win.grid_rowconfigure(0, weight=1)
         win.protocol("WM_DELETE_WINDOW", self._close_mapper_window)
 
-        pop = ClassTransferMapperCanvas(win)
+        pop = ClassTransferMapperCanvas(
+            win,
+            on_change=self._on_mapper_state_change,
+            split_ratio=self.mapper.get_split_ratio(),
+            on_split_change=self._on_mapper_split_change,
+        )
         pop.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         self._pop_mapper = pop
         self.mapper.link(pop)
@@ -518,12 +699,6 @@ class Yolo26ManagerApp(ctk.CTk):
             dlg.destroy()
 
         ctk.CTkButton(dlg, text="Select All Samples", fg_color=BLUE_PRIMARY, hover_color=BLUE_HOVER, command=_apply).pack(pady=8)
-
-    def set_status(self, current: int, total: int, message: str) -> None:
-        def _update() -> None:
-            self.status_label.configure(text=message)
-            self.progress_bar.set(min(1.0, max(0.0, current / max(1, total))))
-        self.after(0, _update)
 
     def pick_root_folder(self) -> None:
         folder = filedialog.askdirectory(initialdir=str(self.datasets_root))
@@ -639,6 +814,8 @@ class Yolo26ManagerApp(ctk.CTk):
         default_count = max(0, int(self.default_count_entry.get() or "20"))
         available = get_class_sample_counts(self.current_ds, count_mode="images")
         self.mapper.set_classes(src_classes, dst_classes, default_count=default_count, available_counts=available)
+        if self.samples_pool:
+            self.render_current_sample()
 
     def apply_default_count(self) -> None:
         try:
@@ -876,8 +1053,12 @@ class Yolo26ManagerApp(ctk.CTk):
             return
 
         sample = self.samples_pool[self.current_sample_idx]
+        hidden = hidden_source_ids(self.active_mapper().get_mapping())
         try:
-            rendered = render_sample_image(sample, self.current_ds.names, line_width=3)
+            rendered = render_sample_image(
+                sample, self.current_ds.names, line_width=3,
+                hidden_class_ids=hidden,
+            )
         except Exception as exc:
             self._render_base = None
             self.sample_canvas.delete("all")
@@ -893,13 +1074,15 @@ class Yolo26ManagerApp(ctk.CTk):
         )
         self._apply_zoom_view()
 
+        visible_ids = sorted(sample.class_ids - hidden)
         cls_summary = ", ".join(
-            f"{cid}:{self.current_ds.names.get(cid, '?')}" for cid in sorted(sample.class_ids)
+            f"{cid}:{self.current_ds.names.get(cid, '?')}" for cid in visible_ids
         ) or "none"
+        visible_boxes = sum(lbl.class_id not in hidden for lbl in sample.labels)
         self.sample_meta_label.configure(
             text=(
                 f"Sample {self.current_sample_idx + 1} / {len(self.samples_pool)}  •  "
-                f"split: {sample.split}  •  boxes: {len(sample.labels)}  •  classes: {cls_summary}"
+                f"split: {sample.split}  •  boxes: {visible_boxes}  •  classes: {cls_summary}"
             )
         )
 
@@ -977,13 +1160,27 @@ class Yolo26ManagerApp(ctk.CTk):
         sample = self.samples_pool[self.current_sample_idx]
         if not messagebox.askyesno("Confirm Delete", f"Delete {sample.image_path.name} and its label?"):
             return
+        paths = [sample.image_path, sample.label_path]
+        before = snapshot_paths(paths)
+
+        def _on_done(_n: int) -> None:
+            def _ui() -> None:
+                self._record_undo(
+                    "delete", f"Delete {sample.image_path.name}", paths, before
+                )
+                self.refresh_after_mutation(f"Deleted {sample.image_path.name}")
+            self.after(0, _ui)
+
         self.runner.submit(
             remove_samples,
             self.current_ds,
             [sample.image_path],
             on_progress=self.set_status,
-            on_done=lambda _n: self.after(0, lambda: self.select_dataset(self.current_ds.name)),
-            on_error=lambda e: self.after(0, lambda: messagebox.showerror("Delete Error", str(e))),
+            on_done=_on_done,
+            on_error=lambda e: self.after(0, lambda: (
+                messagebox.showerror("Delete Error", str(e)),
+                self.show_toast("Delete failed.", kind="error"),
+            )),
         )
 
     def _resolve_target_ds(self) -> DatasetInfo | None:
@@ -1005,13 +1202,26 @@ class Yolo26ManagerApp(ctk.CTk):
         strip_unselected: bool,
         success_title: str = "Transfer Complete",
     ) -> None:
+        try:
+            planned = build_transfer_items(
+                self.current_ds, active_map, active_counts,
+                split_ratios=normalize_ratios(ratios), seed=42,
+            )
+            paths = transfer_touched_paths(self.current_ds, target_ds, planned)
+            before = snapshot_paths(paths)
+        except Exception:
+            paths, before = [], {}
+
         def _on_done(summary: dict[SplitName, int]) -> None:
             def _ui() -> None:
-                self.select_dataset(self.current_ds.name)
-                messagebox.showinfo(
-                    success_title,
-                    f"Added to {target_ds.name}:\n"
-                    f"train: {summary['train']} | val: {summary['val']} | test: {summary['test']}",
+                if paths:
+                    self._record_undo(
+                        "transfer", f"Transfer {len(planned)} samples → {target_ds.name}",
+                        paths, before,
+                    )
+                self.refresh_datasets()
+                self.show_toast(
+                    f"Added {sum(summary.values())} samples to {target_ds.name}", kind="success"
                 )
             self.after(0, _ui)
 
@@ -1027,11 +1237,14 @@ class Yolo26ManagerApp(ctk.CTk):
             overrides=overrides,
             on_progress=self.set_status,
             on_done=_on_done,
-            on_error=lambda e: self.after(0, lambda: messagebox.showerror("Transfer Error", str(e))),
+            on_error=lambda e: self.after(0, lambda: (
+                messagebox.showerror("Transfer Error", str(e)),
+                self.show_toast("Transfer failed.", kind="error"),
+            )),
         )
 
     def move_current_sample(self) -> None:
-        """Move the inspected sample into a chosen target class of another dataset."""
+        """Move the inspected sample using the active class mapping by default."""
         if not self.current_ds or not self.samples_pool:
             return
         target_ds = self._resolve_target_ds()
@@ -1041,42 +1254,126 @@ class Yolo26ManagerApp(ctk.CTk):
         if not sample.class_ids:
             messagebox.showinfo("No Classes", "The selected sample has no labels to move.")
             return
+        active_mapping = self.active_mapper().get_mapping()
 
         def _apply(
-            src_id: int, dst_id: int, move: bool,
+            src_id: int,
+            dst_id: int,
+            move: bool,
+            mapping: dict[int, int],
             overrides: dict[Path, list[LabelLine]] | None,
         ) -> None:
+            paths = single_sample_touched_paths(
+                self.current_ds, target_ds, sample.image_path, sample.label_path,
+                sample.split, "train",
+            )
+            before = snapshot_paths(paths)
+
             def _on_done(_summary: dict[SplitName, int]) -> None:
-                self.after(0, lambda: self.select_dataset(self.current_ds.name))
+                def _ui() -> None:
+                    self._record_undo(
+                        "move", f"Move {sample.image_path.name} → {target_ds.name}",
+                        paths, before,
+                    )
+                    verb = "Moved" if move else "Copied"
+                    self.refresh_after_mutation(f"{verb} {sample.image_path.name}")
+                self.after(0, _ui)
 
             self.runner.submit(
                 transfer_single_sample,
                 self.current_ds, target_ds, sample, src_id, dst_id,
+                mapping=mapping,
                 move=move, strip_unselected=True, overrides=overrides,
                 on_progress=self.set_status,
                 on_done=_on_done,
-                on_error=lambda e: self.after(0, lambda: messagebox.showerror("Move Error", str(e))),
+                on_error=lambda e: self.after(0, lambda: (
+                    messagebox.showerror("Move Error", str(e)),
+                    self.show_toast("Move failed.", kind="error"),
+                )),
             )
 
-        def _after_dialog(src_id: int, dst_id: int, move: bool) -> None:
-            conflict = build_single_conflict(sample, src_id)
+        def _after_dialog(
+            src_id: int, dst_id: int, move: bool, mapping: dict[int, int]
+        ) -> None:
+            conflict = build_single_conflict(sample, src_id, mapping=mapping)
             if conflict.extra_ids:
                 ConflictChoiceDialog(
                     self, [conflict], self.current_ds.names,
-                    on_strip=lambda: _apply(src_id, dst_id, move, None),
+                    on_strip=lambda: _apply(src_id, dst_id, move, mapping, None),
                     on_review=lambda: ConflictReviewDialog(
                         self, [conflict], self.current_ds.names, target_ds.names,
-                        mapping={src_id: dst_id},
-                        on_apply=lambda overrides: _apply(src_id, dst_id, move, overrides),
+                        mapping=mapping,
+                        on_apply=lambda overrides: _apply(
+                            src_id, dst_id, move, mapping, overrides
+                        ),
                     ),
                 )
             else:
-                _apply(src_id, dst_id, move, None)
+                _apply(src_id, dst_id, move, mapping, None)
 
         MoveSampleDialog(
             self, sample, self.current_ds.names, target_ds.names, target_ds.name,
-            self.move_var.get(), _after_dialog,
+            self.move_var.get(), active_mapping, _after_dialog,
         )
+
+    def open_downsample_dialog(self) -> None:
+        """Preview a deterministic down-sample, then apply it in place or export it."""
+        if not self.current_ds:
+            messagebox.showinfo("No Dataset", "Select a dataset first.", parent=self)
+            return
+
+        def _apply(plan, in_place: bool, name: str | None) -> None:
+            dataset = self.current_ds
+            if not in_place:
+                def _on_export(result) -> None:
+                    out, _ = result
+                    self.after(0, lambda: (
+                        self.refresh_datasets(),
+                        self.show_toast(f"Exported {out.name}", kind="success"),
+                    ))
+                self.runner.submit(
+                    export_dataset_downsample,
+                    dataset, plan, self.datasets_root, name or f"{dataset.name}_downsampled",
+                    on_progress=self.set_status,
+                    on_done=_on_export,
+                    on_error=lambda e: self.after(0, lambda: (
+                        messagebox.showerror("Down-sample Error", str(e)),
+                        self.show_toast("Down-sample export failed.", kind="error"),
+                    )),
+                )
+                return
+
+            paths: list[Path] = []
+            for image in plan.remove:
+                split = plan.splits.get(image.resolve(), "train")
+                label = label_path_for_image(dataset, split, image)
+                paths.extend([image, label])
+            before = snapshot_paths(paths)
+
+            def _on_done(_result) -> None:
+                def _ui() -> None:
+                    self._record_undo(
+                        "downsample",
+                        f"Down-sample {dataset.name} ({len(plan.remove)} images)",
+                        paths, before,
+                    )
+                    self.refresh_after_mutation(
+                        f"Removed {len(plan.remove)} images from {dataset.name}"
+                    )
+                self.after(0, _ui)
+
+            self.runner.submit(
+                apply_dataset_downsample,
+                dataset, plan,
+                on_progress=self.set_status,
+                on_done=_on_done,
+                on_error=lambda e: self.after(0, lambda: (
+                    messagebox.showerror("Down-sample Error", str(e)),
+                    self.show_toast("Down-sample failed.", kind="error"),
+                )),
+            )
+
+        DownsampleDialog(self, self.current_ds, _apply)
 
     def run_mapped_transfer(self) -> None:
         if not self.current_ds:

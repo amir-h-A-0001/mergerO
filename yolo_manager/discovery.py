@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import yaml
 
-from .models import DatasetInfo, LabelLine, SplitName
+from .models import NO_LABEL_ID, DatasetInfo, LabelLine, SplitName
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 SPLITS: tuple[SplitName, ...] = ("train", "val", "test")
@@ -207,6 +207,8 @@ def parse_label_file(label_path: Path) -> list[LabelLine]:
         if len(parts) < 5:
             continue
         cls_id = int(float(parts[0]))
+        if cls_id == NO_LABEL_ID:
+            continue
         coords = [float(x) for x in parts[1:]]
         lines.append(LabelLine(class_id=cls_id, coords=coords))
     return lines
@@ -214,7 +216,9 @@ def parse_label_file(label_path: Path) -> list[LabelLine]:
 
 def write_label_file(label_path: Path, labels: list[LabelLine]) -> None:
     label_path.parent.mkdir(parents=True, exist_ok=True)
-    content = "\n".join(lbl.to_yolo_str() for lbl in labels)
+    content = "\n".join(
+        lbl.to_yolo_str() for lbl in labels if lbl.class_id != NO_LABEL_ID
+    )
     if content:
         content += "\n"
     label_path.write_text(content, encoding="utf-8")

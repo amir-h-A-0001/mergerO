@@ -21,7 +21,7 @@ from .discovery import (
     write_label_file,
 )
 from .image_io import open_rgb_upright
-from .models import DatasetInfo, LabelLine, ProgressCallback, SplitName
+from .models import NO_LABEL_ID, DatasetInfo, LabelLine, ProgressCallback, SplitName
 
 ParamKind = Literal["bool", "int", "float", "choice", "tuple2_float", "tuple2_int"]
 AugCategory = Literal["geometric", "photometric", "blur_noise", "occlusion", "multi_image"]
@@ -464,7 +464,11 @@ def apply_single_sample_augmentation(
     Saved outputs are re-encoded without the stale EXIF Orientation tag.
     """
     img = image.convert("RGB")
-    cur_labels = [LabelLine(lbl.class_id, list(lbl.coords)) for lbl in labels]
+    cur_labels = [
+        LabelLine(lbl.class_id, list(lbl.coords))
+        for lbl in labels
+        if lbl.class_id != NO_LABEL_ID
+    ]
 
     has_polygons = any(len(lbl.coords) >= 6 for lbl in cur_labels)
     if has_polygons and config.filters.skip_polygon_samples:

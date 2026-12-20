@@ -1,23 +1,55 @@
 from .discovery import get_available_datasets, get_classes, load_dataset
 from .image_io import open_rgb_upright
-from .models import DatasetInfo, DatasetStats, LabelLine, SampleRecord, SplitSummary
+from .models import (
+    NO_LABEL_ID,
+    NO_LABEL_NAME,
+    NO_LABEL_OPTION,
+    DatasetInfo,
+    DatasetStats,
+    LabelLine,
+    SampleRecord,
+    SplitSummary,
+    class_choices,
+    format_class_choice,
+    is_no_label,
+    parse_class_choice,
+)
 from .mutations import (
+    apply_dataset_downsample,
     change_split_distribution,
     create_dataset,
+    export_dataset_downsample,
+    plan_dataset_downsample,
     remap_class_id,
     remove_samples,
     rename_class,
     transfer_class_samples,
 )
 from .sampling import (
+    DownsampleOptions,
+    DownsamplePlan,
+    DownsampleResult,
+    DownsampleSummary,
+    apply_downsample_in_place,
+    export_downsampled_dataset,
+    format_downsample_summary,
     get_samples_by_class,
     get_samples_for_all_classes,
+    plan_downsample,
     render_sample_image,
     visualize_samples,
 )
 from .stats import get_class_sample_counts, get_dataset_stats, get_split_summary
+from .undo import UndoEntry, UndoJournal, UndoConflictError, snapshot_paths
 
 __all__ = [
+    "NO_LABEL_ID",
+    "NO_LABEL_NAME",
+    "NO_LABEL_OPTION",
+    "is_no_label",
+    "parse_class_choice",
+    "format_class_choice",
+    "class_choices",
     "DatasetInfo",
     "DatasetStats",
     "LabelLine",
@@ -32,6 +64,14 @@ __all__ = [
     "get_dataset_stats",
     "get_samples_by_class",
     "get_samples_for_all_classes",
+    "DownsampleOptions",
+    "DownsamplePlan",
+    "DownsampleResult",
+    "DownsampleSummary",
+    "plan_downsample",
+    "apply_downsample_in_place",
+    "export_downsampled_dataset",
+    "format_downsample_summary",
     "render_sample_image",
     "visualize_samples",
     "create_dataset",
@@ -40,4 +80,11 @@ __all__ = [
     "transfer_class_samples",
     "remove_samples",
     "change_split_distribution",
+    "apply_dataset_downsample",
+    "export_dataset_downsample",
+    "plan_dataset_downsample",
+    "UndoEntry",
+    "UndoJournal",
+    "UndoConflictError",
+    "snapshot_paths",
 ]
