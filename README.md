@@ -9,10 +9,10 @@ Place your YOLO datasets inside a root folder (default: `./datasets`). Each data
 ```text
 datasets/
 +-- dataset_a/
-¦   +-- data.yaml
-¦   +-- train/images/  train/labels/
-¦   +-- val/images/    val/labels/
-¦   +-- test/images/   test/labels/
+|   +-- data.yaml
+|   +-- train/images/  train/labels/
+|   +-- val/images/    val/labels/
+|   +-- test/images/   test/labels/
 +-- dataset_b/
     +-- data.yaml
     +-- train/images/  train/labels/
