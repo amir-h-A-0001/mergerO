@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .discovery import (
     SPLITS,
+    copy_credit_files,
     iter_split_images,
     label_path_for_image,
     parse_label_file,
@@ -553,4 +554,6 @@ def export_downsampled_dataset(
             progress(idx, total, f"Exporting {img.name}")
     save_data_yaml(out)
     result.created_paths.append(out.yaml_path)
+    for copied in copy_credit_files(dataset.root, out.root, source_name=dataset.name):
+        result.created_paths.append(copied)
     return out, result

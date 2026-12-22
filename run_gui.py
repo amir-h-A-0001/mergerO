@@ -1,7 +1,7 @@
 """Compatibility wrapper for the YOLO26 Dataset Manager GUI.
 
 The implementation now lives in :mod:`yolo_manager.gui`.  Launch the app with
-``python gui_ctk.py`` or ``python -m yolo_manager.gui``.
+``python run_gui.py`` or ``python -m yolo_manager.gui``.
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ from yolo_manager.gui import (
     transfer_with_mapping_ratios,
 )
 
-# Compatibility aliases for helpers that used to live directly in gui_ctk.py.
+# Compatibility aliases for helpers that used to live directly in the legacy gui_ctk.py wrapper.
 _normalize_ratios = normalize_ratios
 _allocate_counts = allocate_counts
 

@@ -14,6 +14,7 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 from .discovery import (
     SPLITS,
+    copy_credit_files,
     iter_split_images,
     label_path_for_image,
     load_dataset,
@@ -826,6 +827,7 @@ def augment_dataset(
             if progress:
                 progress(done, max(1, total_work), f"Augmenting {split}/{img_path.name}")
 
+    copy_credit_files(source.root, out_root, source_name=source.name)
     return load_dataset(yaml_path)
 
 

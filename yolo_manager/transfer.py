@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .discovery import (
     SPLITS,
+    copy_credit_files,
     iter_split_images,
     label_path_for_image,
     parse_label_file,
@@ -141,6 +142,8 @@ def _prepare_target_names(target: DatasetInfo, mapping: dict[int, int], source: 
         dirty = True
     if dirty:
         save_data_yaml(target)
+    # Preserve dataset notes/credits when merging into another dataset.
+    copy_credit_files(source.root, target.root, source_name=source.name)
 
 
 def hidden_source_ids(mapping: dict[int, int] | None) -> set[int]:

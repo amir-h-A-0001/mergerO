@@ -79,6 +79,7 @@ class Yolo26ManagerApp(ctk.CTk):
         self.sample_labels_map: dict[str, int] = {}
         self.current_sample_idx: int = 0
         self._preview_photo: ImageTk.PhotoImage | None = None
+        self._preferred_sample_after_reload: Path | None = None
 
         # Inspector zoom/pan state
         self._render_base: Image.Image | None = None
@@ -96,7 +97,9 @@ class Yolo26ManagerApp(ctk.CTk):
 
         # Bounded undo stack for recent single-sample and batch mutations.
         self.undo_journal = UndoJournal(maxlen=25)
-        self._mapper_split_ratio = self._load_ui_state()
+        ui_state = self._load_ui_state()
+        self._mapper_split_ratio = float(ui_state.get("mapper_split_ratio", 0.56))
+        self._skip_sample_review = bool(ui_state.get("skip_sample_review", False))
         self._toast_after: str | None = None
 
         self._build_layout()
@@ -110,19 +113,24 @@ class Yolo26ManagerApp(ctk.CTk):
     def _ui_state_path() -> Path:
         return Path.home() / ".yolo26-manager" / "ui_state.json"
 
-    def _load_ui_state(self) -> float:
+    def _load_ui_state(self) -> dict[str, object]:
         try:
             data = json.loads(self._ui_state_path().read_text(encoding="utf-8"))
-            return float(data.get("mapper_split_ratio", 0.56))
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError, TypeError):
-            return 0.56
+            return {}
 
     def _save_ui_state(self) -> None:
         try:
             path = self._ui_state_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
-                json.dumps({"mapper_split_ratio": self._mapper_split_ratio}),
+                json.dumps(
+                    {
+                        "mapper_split_ratio": self._mapper_split_ratio,
+                        "skip_sample_review": self._skip_sample_review,
+                    }
+                ),
                 encoding="utf-8",
             )
         except OSError:
@@ -130,6 +138,10 @@ class Yolo26ManagerApp(ctk.CTk):
 
     def _on_mapper_split_change(self, ratio: float) -> None:
         self._mapper_split_ratio = ratio
+        self._save_ui_state()
+
+    def _set_skip_sample_review(self, value: bool) -> None:
+        self._skip_sample_review = bool(value)
         self._save_ui_state()
 
     def set_status(self, current: int, total: int, message: str) -> None:
@@ -230,10 +242,27 @@ class Yolo26ManagerApp(ctk.CTk):
         self._refresh_undo_state()
         self.show_toast(f"Undone: {undone.label}", kind="success")
 
-    def refresh_after_mutation(self, message: str, *, kind: str = "success") -> None:
-        self.refresh_datasets()
+    def refresh_after_mutation(
+        self,
+        message: str,
+        *,
+        kind: str = "success",
+        preserve_selection: bool = True,
+        preserve_mapping: bool = True,
+        preferred_sample_path: Path | None = None,
+    ) -> None:
         self._refresh_undo_state()
         self.show_toast(message, kind=kind)
+        if self.current_ds:
+            # Preserve mapping and keep inspector position stable after mutations.
+            self._preferred_sample_after_reload = preferred_sample_path
+            self.select_dataset(
+                self.current_ds.name,
+                preserve_selection=preserve_selection,
+                preserve_mapping=preserve_mapping,
+            )
+        else:
+            self.refresh_datasets()
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=0, minsize=235)
@@ -753,15 +782,75 @@ class Yolo26ManagerApp(ctk.CTk):
             return
         ExportAugmentWindow(self, self.current_ds, options=options)
 
-    def select_dataset(self, name: str) -> None:
+    def select_dataset(
+        self,
+        name: str,
+        *,
+        preserve_selection: bool = False,
+        preserve_mapping: bool = False,
+    ) -> None:
         ds = next((d for d in self.datasets if d.name == name), None)
         if not ds:
             return
-        self.current_ds = load_dataset(ds.yaml_path)
-        self.ds_title.configure(text=self.current_ds.name)
+        selected_path = None
+        if preserve_selection and self.samples_pool and 0 <= self.current_sample_idx < len(self.samples_pool):
+            selected_path = self.samples_pool[self.current_sample_idx].image_path.resolve()
+        sample_opts = self._sample_filter_options()
+        self.set_status(0, 4, f"Loading dataset '{ds.name}'... (data.yaml)")
+        self.runner.submit(
+            self._load_dataset_payload,
+            ds,
+            sample_opts,
+            on_progress=self.set_status,
+            on_done=lambda payload: self.after(
+                0,
+                lambda: self._apply_dataset_payload(
+                    payload,
+                    preserve_selection_path=selected_path,
+                    preserve_mapping=preserve_mapping,
+                ),
+            ),
+            on_error=lambda e: self.after(0, lambda: (
+                self.set_status(0, 1, f"Failed to load {ds.name}"),
+                messagebox.showerror("Load Dataset Error", str(e)),
+            )),
+        )
 
-        stats = get_dataset_stats(self.current_ds)
-        classes = get_classes(self.current_ds)
+    def _sample_filter_options(self) -> dict[str, object]:
+        split_val = self.split_filter.get() if hasattr(self, "split_filter") else "all"
+        cls_choice = self.class_filter.get() if hasattr(self, "class_filter") else "all"
+        try:
+            limit = max(1, int(self.sample_limit_entry.get() or "100"))
+        except Exception:
+            limit = 100
+        return {"split": split_val, "class": cls_choice, "limit": limit}
+
+    def _load_dataset_payload(self, ds: DatasetInfo, sample_opts: dict[str, object] | None = None, *, progress=None):
+        def p(step: int, total: int, msg: str) -> None:
+            if progress:
+                progress(step, total, msg)
+        p(1, 4, f"Loading dataset '{ds.name}'... (data.yaml)")
+        loaded = load_dataset(ds.yaml_path)
+        p(2, 4, f"Loading dataset '{ds.name}'... (stats)")
+        stats = get_dataset_stats(loaded)
+        p(3, 4, f"Loading dataset '{ds.name}'... (classes)")
+        classes = get_classes(loaded)
+        available = get_class_sample_counts(loaded, count_mode="images")
+        p(4, 4, f"Loading dataset '{ds.name}'... (samples)")
+        samples = self._collect_samples(loaded, options=sample_opts)
+        return {"dataset": loaded, "stats": stats, "classes": classes, "available": available, "samples": samples}
+
+    def _apply_dataset_payload(
+        self,
+        payload: dict,
+        *,
+        preserve_selection_path: Path | None = None,
+        preserve_mapping: bool = False,
+    ) -> None:
+        self.current_ds = payload["dataset"]
+        stats = payload["stats"]
+        classes = payload["classes"]
+        self.ds_title.configure(text=self.current_ds.name)
 
         self.card_classes.set_value(len(classes))
         self.card_images.set_value(stats.total_images)
@@ -801,10 +890,13 @@ class Yolo26ManagerApp(ctk.CTk):
             if self.target_ds_combo.get() not in other_names:
                 self.target_ds_combo.set(other_names[0])
 
-        self.sync_mapper_classes()
-        self.load_sample_pool()
+        self.sync_mapper_classes(preserve_state=preserve_mapping, available_counts=payload.get("available"))
+        self._apply_sample_pool(payload["samples"], preserve_selection_path=preserve_selection_path)
+        self.set_status(4, 4, f"Loaded dataset '{self.current_ds.name}'")
 
-    def sync_mapper_classes(self) -> None:
+    def sync_mapper_classes(
+        self, *, preserve_state: bool = True, available_counts: dict[int, int] | None = None
+    ) -> None:
         if not self.current_ds:
             return
         src_classes = get_classes(self.current_ds)
@@ -812,8 +904,11 @@ class Yolo26ManagerApp(ctk.CTk):
         target_ds = next((d for d in self.datasets if d.name == target_name), None)
         dst_classes = get_classes(target_ds) if target_ds else src_classes
         default_count = max(0, int(self.default_count_entry.get() or "20"))
-        available = get_class_sample_counts(self.current_ds, count_mode="images")
-        self.mapper.set_classes(src_classes, dst_classes, default_count=default_count, available_counts=available)
+        available = available_counts or get_class_sample_counts(self.current_ds, count_mode="images")
+        self.mapper.set_classes(
+            src_classes, dst_classes, default_count=default_count,
+            available_counts=available, preserve_state=preserve_state,
+        )
         if self.samples_pool:
             self.render_current_sample()
 
@@ -914,27 +1009,24 @@ class Yolo26ManagerApp(ctk.CTk):
             on_error=lambda e: self.after(0, lambda: messagebox.showerror("Resplit Error", str(e))),
         )
 
-    def load_sample_pool(self) -> None:
-        if not self.current_ds:
-            return
-        limit = max(1, int(self.sample_limit_entry.get() or "100"))
-        split_val = self.split_filter.get()
+    def _collect_samples(self, dataset: DatasetInfo, *, options: dict[str, object] | None = None) -> list[SampleRecord]:
+        opts = options or self._sample_filter_options()
+        limit = max(1, int(opts.get("limit", 100)))
+        split_val = str(opts.get("split", "all"))
         splits = SPLITS if split_val == "all" else (split_val,)  # type: ignore[arg-type]
-
-        cls_choice = self.class_filter.get()
+        cls_choice = str(opts.get("class", "all"))
         samples: list[SampleRecord] = []
         seen_paths: set[Path] = set()
-
         if cls_choice == "all":
             for split in splits:
-                for img_path in iter_split_images(self.current_ds.split_images[split]):
+                for img_path in iter_split_images(dataset.split_images[split]):
                     if img_path in seen_paths:
                         continue
                     seen_paths.add(img_path)
-                    lbl_path = label_path_for_image(self.current_ds, split, img_path)
+                    lbl_path = label_path_for_image(dataset, split, img_path)
                     samples.append(
                         SampleRecord(
-                            dataset_name=self.current_ds.name,
+                            dataset_name=dataset.name,
                             split=split,
                             image_path=img_path,
                             label_path=lbl_path,
@@ -942,15 +1034,39 @@ class Yolo26ManagerApp(ctk.CTk):
                         )
                     )
                     if len(samples) >= limit:
-                        break
-                if len(samples) >= limit:
-                    break
+                        return samples
         else:
-            cid = int(cls_choice.split(":", 1)[0])
-            samples = get_samples_by_class(self.current_ds, cid, limit=limit, splits=splits)
+            try:
+                cid = int(cls_choice.split(":", 1)[0])
+            except ValueError:
+                return []
+            samples = get_samples_by_class(dataset, cid, limit=limit, splits=splits)
+        return samples
 
+    def load_sample_pool(self) -> None:
+        if not self.current_ds:
+            return
+        selected_path = None
+        if self.samples_pool and 0 <= self.current_sample_idx < len(self.samples_pool):
+            selected_path = self.samples_pool[self.current_sample_idx].image_path.resolve()
+        samples = self._collect_samples(self.current_ds)
+        self._apply_sample_pool(samples, preserve_selection_path=selected_path)
+
+    def _apply_sample_pool(self, samples: list[SampleRecord], *, preserve_selection_path: Path | None = None) -> None:
+        if preserve_selection_path is None:
+            preserve_selection_path = getattr(self, "_preferred_sample_after_reload", None)
+        self._preferred_sample_after_reload = None
         self.samples_pool = samples
-        self.current_sample_idx = 0
+        idx = 0
+        if preserve_selection_path is not None:
+            for i, sample in enumerate(samples):
+                if sample.image_path.resolve() == preserve_selection_path:
+                    idx = i
+                    break
+            else:
+                # keep nearest valid index if the exact sample disappeared
+                idx = min(self.current_sample_idx, max(0, len(samples) - 1))
+        self.current_sample_idx = idx
 
         labels_list: list[str] = []
         self.sample_labels_map.clear()
@@ -961,10 +1077,8 @@ class Yolo26ManagerApp(ctk.CTk):
 
         choices = labels_list or ["(no matching samples)"]
         self.sample_picker.configure(values=choices)
-        self.sample_picker.set(choices[0])
+        self.sample_picker.set(choices[min(idx, len(choices) - 1)])
         self._rebuild_left_sample_list()
-
-        self.fit_view()
         self.render_current_sample()
 
     def _rebuild_left_sample_list(self) -> None:

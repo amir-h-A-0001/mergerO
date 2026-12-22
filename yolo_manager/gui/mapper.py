@@ -244,7 +244,13 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         dst_classes: dict[int, str],
         default_count: int = 20,
         available_counts: dict[int, int] | None = None,
+        *,
+        preserve_state: bool = False,
     ) -> None:
+        prev_mapping = dict(self.mapping)
+        prev_counts = dict(self.counts_per_class)
+        prev_included = {k: v.get() for k, v in self.included_vars.items()}
+
         self.src_classes = dict(sorted(src_classes.items()))
         self.dst_classes = dict(sorted(dst_classes.items()))
         self.included_vars.clear()
@@ -255,16 +261,23 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
 
         dst_ids = list(self.dst_classes.keys())
         fallback_dst = dst_ids[0] if dst_ids else 0
+        valid_dst = set(dst_ids) | {NO_LABEL_ID}
 
         for src_id, src_name in self.src_classes.items():
             matched_dst = next((k for k, v in self.dst_classes.items() if v == src_name), None)
-            self.mapping[src_id] = (
+            default_dst = (
                 matched_dst
                 if matched_dst is not None
                 else (src_id if src_id in self.dst_classes else fallback_dst)
             )
-            self.included_vars[src_id] = tk.BooleanVar(value=matched_dst is not None)
-            self.counts_per_class[src_id] = default_count
+            if preserve_state and src_id in prev_mapping and prev_mapping[src_id] in valid_dst:
+                self.mapping[src_id] = prev_mapping[src_id]
+                self.included_vars[src_id] = tk.BooleanVar(value=prev_included.get(src_id, False))
+                self.counts_per_class[src_id] = max(0, int(prev_counts.get(src_id, default_count)))
+            else:
+                self.mapping[src_id] = default_dst
+                self.included_vars[src_id] = tk.BooleanVar(value=matched_dst is not None)
+                self.counts_per_class[src_id] = default_count
 
         self._rebuild_controls()
         self.redraw()

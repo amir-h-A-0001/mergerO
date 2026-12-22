@@ -7,6 +7,7 @@ from .models import NO_LABEL_ID, DatasetInfo, LabelLine, SplitName
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 SPLITS: tuple[SplitName, ...] = ("train", "val", "test")
+CREDIT_NAME_HINTS = ("readme", "credit", "license", "licence", "citation", "notice")
 
 
 def _parse_names(raw_names: object) -> dict[int, str]:
@@ -222,3 +223,70 @@ def write_label_file(label_path: Path, labels: list[LabelLine]) -> None:
     if content:
         content += "\n"
     label_path.write_text(content, encoding="utf-8")
+
+
+def is_credit_or_note_text(path: Path, dataset_root: Path) -> bool:
+    """True for human-readable dataset notes/credits that are not YOLO labels."""
+    if path.suffix.lower() != ".txt":
+        return False
+    name = path.name.lower()
+    if name in {"classes.txt", "data.txt"}:
+        return False
+    try:
+        rel = path.resolve().relative_to(dataset_root.resolve())
+    except Exception:
+        rel = Path(path.name)
+    # Never copy label files from split label folders.
+    if any(part.lower() == "labels" for part in rel.parts[:-1]):
+        return False
+    if "images" in {p.lower() for p in rel.parts[:-1]}:
+        return False
+    stem = path.stem.lower()
+    if any(hint in stem for hint in CREDIT_NAME_HINTS):
+        return True
+    # Generic top-level/root-ish note files are still useful metadata.
+    return len(rel.parts) <= 2
+
+
+def collect_credit_files(dataset_root: Path) -> list[Path]:
+    """Find credit/note text files that should follow a dataset export/merge."""
+    root = Path(dataset_root)
+    if not root.exists():
+        return []
+    found: list[Path] = []
+    for path in root.rglob("*.txt"):
+        if is_credit_or_note_text(path, root):
+            found.append(path)
+    return sorted(found, key=lambda p: str(p.relative_to(root)).lower())
+
+
+def copy_credit_files(
+    source_root: Path,
+    target_root: Path,
+    *,
+    source_name: str | None = None,
+) -> list[Path]:
+    """Copy/merge source credit files into target root without touching data.yaml."""
+    copied: list[Path] = []
+    src_root = Path(source_root)
+    dst_root = Path(target_root)
+    dst_root.mkdir(parents=True, exist_ok=True)
+    label = source_name or src_root.name
+    for src in collect_credit_files(src_root):
+        rel = src.relative_to(src_root)
+        dst = dst_root / rel
+        if dst.resolve() == src.resolve():
+            continue
+        if dst.exists():
+            src_bytes = src.read_bytes()
+            dst_bytes = dst.read_bytes()
+            if src_bytes == dst_bytes:
+                continue
+            merged_name = f"{dst.stem}__from_{label}{dst.suffix}"
+            dst = dst_root / rel.with_name(merged_name)
+            if dst.exists() and dst.read_bytes() == src_bytes:
+                continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied.append(dst)
+    return copied
