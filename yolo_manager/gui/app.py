@@ -28,7 +28,15 @@ from yolo_manager import (
 )
 from yolo_manager.discovery import SPLITS, iter_split_images, label_path_for_image, parse_label_file
 from yolo_manager.gui_adapter import GuiTaskRunner
-from yolo_manager.models import DatasetInfo, LabelLine, SampleRecord, SplitName
+from yolo_manager.models import (
+    NO_LABEL_ID,
+    NO_LABEL_NAME,
+    NO_LABEL_OPTION,
+    DatasetInfo,
+    LabelLine,
+    SampleRecord,
+    SplitName,
+)
 from yolo_manager.stats import get_class_sample_counts
 from yolo_manager.transfer import (
     build_single_conflict,
@@ -46,7 +54,13 @@ from yolo_manager.undo import (
     transfer_touched_paths,
 )
 
-from .dialogs import ConflictChoiceDialog, ConflictReviewDialog, DownsampleDialog, MoveSampleDialog
+from .dialogs import (
+    ClassSplitRatiosDialog,
+    ConflictChoiceDialog,
+    ConflictReviewDialog,
+    DownsampleDialog,
+    MoveSampleDialog,
+)
 from .export_window import AugmentationWindowOptions, ExportAugmentWindow
 from .helpers import _write_yaml_names, transfer_with_mapping_ratios
 from .mapper import ClassTransferMapperCanvas
@@ -100,6 +114,7 @@ class Yolo26ManagerApp(ctk.CTk):
         ui_state = self._load_ui_state()
         self._mapper_split_ratio = float(ui_state.get("mapper_split_ratio", 0.56))
         self._skip_sample_review = bool(ui_state.get("skip_sample_review", False))
+        self._per_class_split_ratios: dict[int, dict[SplitName, float]] = self._load_class_split_ratios(ui_state)
         self._toast_after: str | None = None
 
         self._build_layout()
@@ -120,6 +135,28 @@ class Yolo26ManagerApp(ctk.CTk):
         except (OSError, ValueError, TypeError):
             return {}
 
+    @staticmethod
+    def _load_class_split_ratios(ui_state: dict[str, object]) -> dict[int, dict[SplitName, float]]:
+        raw = ui_state.get("per_class_split_ratios")
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[int, dict[SplitName, float]] = {}
+        for cid_key, ratios in raw.items():
+            try:
+                cid = int(cid_key)
+                if not isinstance(ratios, dict):
+                    continue
+                cleaned = {
+                    s: max(0.0, float(ratios.get(s, 0.0)))
+                    for s in SPLITS
+                }
+                if all(v == 0.0 for v in cleaned.values()):
+                    continue
+                out[cid] = normalize_ratios(cleaned)
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def _save_ui_state(self) -> None:
         try:
             path = self._ui_state_path()
@@ -129,6 +166,10 @@ class Yolo26ManagerApp(ctk.CTk):
                     {
                         "mapper_split_ratio": self._mapper_split_ratio,
                         "skip_sample_review": self._skip_sample_review,
+                        "per_class_split_ratios": {
+                            str(cid): ratios
+                            for cid, ratios in self._per_class_split_ratios.items()
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -587,6 +628,14 @@ class Yolo26ManagerApp(ctk.CTk):
         self.ratio_test.insert(0, "0.1")
         self.ratio_test.pack(side="left", padx=(6, 2), pady=6)
         tip(ctk.CTkLabel(ratio_row, text="te", font=ctk.CTkFont(size=11)), "Test.").pack(side="left")
+        tip(
+            ctk.CTkButton(
+                ratio_row, text="Class Ratios...", width=112, height=26,
+                fg_color=BLUE_SOFT, hover_color=BLUE_SOFT_HOVER,
+                command=self.open_class_split_ratios_dialog,
+            ),
+            "Set an independent train / val / test ratio for every source class.",
+        ).pack(side="right", padx=(0, 6), pady=6)
 
         self._right_panel = right
         self.mapper = ClassTransferMapperCanvas(
@@ -707,6 +756,8 @@ class Yolo26ManagerApp(ctk.CTk):
         if not self.current_ds:
             return
         choices = [f"{cid}: {name}" for cid, name in sorted(self.current_ds.names.items())]
+        if get_dataset_stats(self.current_ds).unlabeled_images:
+            choices.append(NO_LABEL_OPTION)
         if not choices:
             return
         dlg = ctk.CTkToplevel(self)
@@ -852,6 +903,15 @@ class Yolo26ManagerApp(ctk.CTk):
         classes = payload["classes"]
         self.ds_title.configure(text=self.current_ds.name)
 
+        active_ids = set(self.current_ds.names) | {NO_LABEL_ID}
+        pruned = {
+            cid: ratios for cid, ratios in self._per_class_split_ratios.items()
+            if cid in active_ids
+        }
+        if len(pruned) != len(self._per_class_split_ratios):
+            self._per_class_split_ratios = pruned
+            self._save_ui_state()
+
         self.card_classes.set_value(len(classes))
         self.card_images.set_value(stats.total_images)
         self.card_annotations.set_value(stats.total_annotations)
@@ -863,7 +923,8 @@ class Yolo26ManagerApp(ctk.CTk):
             f"{'train':>6}  {'val':>6}  {'test':>6}"
         ]
         lines.append("-" * 66)
-        for cid, cname in classes.items():
+        table_rows = list(classes.items()) + [(NO_LABEL_ID, NO_LABEL_NAME)]
+        for cid, cname in table_rows:
             sc = stats.class_split_counts.get(cid) if hasattr(stats, "class_split_counts") else None
             tr = sc.images["train"] if sc else 0
             va = sc.images["val"] if sc else 0
@@ -879,7 +940,7 @@ class Yolo26ManagerApp(ctk.CTk):
         self.class_table.insert("1.0", "\n".join(lines))
         self.class_table.configure(state="disabled")
 
-        filter_vals = ["all"] + [f"{k}: {v}" for k, v in classes.items()]
+        filter_vals = ["all"] + [f"{k}: {v}" for k, v in classes.items()] + [NO_LABEL_OPTION]
         self.class_filter.configure(values=filter_vals)
         if self.class_filter.get() not in filter_vals:
             self.class_filter.set("all")
@@ -899,10 +960,10 @@ class Yolo26ManagerApp(ctk.CTk):
     ) -> None:
         if not self.current_ds:
             return
-        src_classes = get_classes(self.current_ds)
+        src_classes = {**get_classes(self.current_ds), NO_LABEL_ID: NO_LABEL_NAME}
         target_name = self.target_ds_combo.get()
         target_ds = next((d for d in self.datasets if d.name == target_name), None)
-        dst_classes = get_classes(target_ds) if target_ds else src_classes
+        dst_classes = get_classes(target_ds) if target_ds else get_classes(self.current_ds)
         default_count = max(0, int(self.default_count_entry.get() or "20"))
         available = available_counts or get_class_sample_counts(self.current_ds, count_mode="images")
         self.mapper.set_classes(
@@ -1191,7 +1252,7 @@ class Yolo26ManagerApp(ctk.CTk):
         visible_ids = sorted(sample.class_ids - hidden)
         cls_summary = ", ".join(
             f"{cid}:{self.current_ds.names.get(cid, '?')}" for cid in visible_ids
-        ) or "none"
+        ) or NO_LABEL_OPTION
         visible_boxes = sum(lbl.class_id not in hidden for lbl in sample.labels)
         self.sample_meta_label.configure(
             text=(
@@ -1319,7 +1380,9 @@ class Yolo26ManagerApp(ctk.CTk):
         try:
             planned = build_transfer_items(
                 self.current_ds, active_map, active_counts,
-                split_ratios=normalize_ratios(ratios), seed=42,
+                split_ratios=normalize_ratios(ratios),
+                per_class_split_ratios=self._per_class_split_ratios,
+                seed=42,
             )
             paths = transfer_touched_paths(self.current_ds, target_ds, planned)
             before = snapshot_paths(paths)
@@ -1334,8 +1397,10 @@ class Yolo26ManagerApp(ctk.CTk):
                         paths, before,
                     )
                 self.refresh_datasets()
+                detail = " (per-class split ratios)" if self._per_class_split_ratios else ""
                 self.show_toast(
-                    f"Added {sum(summary.values())} samples to {target_ds.name}", kind="success"
+                    f"Added {sum(summary.values())} samples to {target_ds.name}{detail}",
+                    kind="success",
                 )
             self.after(0, _ui)
 
@@ -1346,6 +1411,7 @@ class Yolo26ManagerApp(ctk.CTk):
             active_map,
             active_counts,
             split_ratios=ratios,
+            per_class_split_ratios=self._per_class_split_ratios,
             move=move,
             strip_unselected=strip_unselected,
             overrides=overrides,
@@ -1365,9 +1431,6 @@ class Yolo26ManagerApp(ctk.CTk):
         if target_ds is None:
             return
         sample = self.samples_pool[self.current_sample_idx]
-        if not sample.class_ids:
-            messagebox.showinfo("No Classes", "The selected sample has no labels to move.")
-            return
         active_mapping = self.active_mapper().get_mapping()
 
         def _apply(
@@ -1489,6 +1552,33 @@ class Yolo26ManagerApp(ctk.CTk):
 
         DownsampleDialog(self, self.current_ds, _apply)
 
+    def open_class_split_ratios_dialog(self) -> None:
+        """Edit each source class's own train/val/test distribution."""
+        if not self.current_ds:
+            messagebox.showinfo("No Dataset", "Select a dataset first.", parent=self)
+            return
+        try:
+            global_ratios = normalize_ratios({
+                "train": float(self.ratio_train.get() or 0),
+                "val": float(self.ratio_val.get() or 0),
+                "test": float(self.ratio_test.get() or 0),
+            })
+        except ValueError:
+            messagebox.showerror("Invalid Ratio", "Enter numeric train, val, and test split weights.", parent=self)
+            return
+        mapping_plan, counts_plan = self.active_mapper().get_active_transfer_plan()
+        overrides = dict(self._per_class_split_ratios)
+
+        def _apply(updated: dict[int, dict[SplitName, float]]) -> None:
+            self._per_class_split_ratios = updated
+            self._save_ui_state()
+            self.show_toast("Per-class split ratios updated.", kind="success")
+
+        ClassSplitRatiosDialog(
+            self, self.current_ds, global_ratios, overrides,
+            mapping_plan, counts_plan, _apply,
+        )
+
     def run_mapped_transfer(self) -> None:
         if not self.current_ds:
             return
@@ -1522,7 +1612,9 @@ class Yolo26ManagerApp(ctk.CTk):
         try:
             preview_items = build_transfer_items(
                 self.current_ds, mapping_plan, counts_plan,
-                split_ratios=normalize_ratios(ratios), seed=42,
+                split_ratios=normalize_ratios(ratios),
+                per_class_split_ratios=self._per_class_split_ratios,
+                seed=42,
             )
             conflicts = find_conflicts(preview_items, mapping_plan)
         except Exception as exc:

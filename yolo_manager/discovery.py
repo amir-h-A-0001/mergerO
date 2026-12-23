@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 import yaml
 
@@ -148,13 +149,42 @@ def get_available_datasets(datasets_root: str | Path) -> list[DatasetInfo]:
     return datasets
 
 
+def dataset_layout(dataset: DatasetInfo) -> str:
+    """Return split layout: 'type_first' (images/<split>) or 'split_first' (<split>/images).
+
+    Uses existing split directories when available so merges/updates preserve the
+    dataset's actual on-disk format.
+    """
+    votes = {"type_first": 0, "split_first": 0}
+    for split in SPLITS:
+        img = dataset.split_images.get(split)
+        if img is None:
+            continue
+        parts = [p.lower() for p in Path(img).parts]
+        # Prefer real directories; unresolved fallback candidates are weaker evidence.
+        weight = 2 if Path(img).exists() else 1
+        if len(parts) >= 2 and parts[-1] == split.lower() and parts[-2] == "images":
+            votes["type_first"] += weight
+        elif len(parts) >= 2 and parts[-1] == "images" and parts[-2] == split.lower():
+            votes["split_first"] += weight
+    # Default to canonical split-first when unknown/mixed.
+    return "type_first" if votes["type_first"] > votes["split_first"] else "split_first"
+
+
+def _split_yaml_paths(layout: str) -> dict[SplitName, str]:
+    if layout == "type_first":
+        return {s: f"images/{s}" for s in SPLITS}
+    return {s: f"{s}/images" for s in SPLITS}
+
+
 def save_data_yaml(dataset: DatasetInfo) -> None:
-    """Write data.yaml using the canonical <split>/images layout."""
+    """Write data.yaml while preserving the dataset's current split layout."""
+    split_paths = _split_yaml_paths(dataset_layout(dataset))
+    # No absolute "path" entry: keep data.yaml portable across machines/folders.
     payload = {
-        "path": str(dataset.root),
-        "train": "train/images",
-        "val": "val/images",
-        "test": "test/images",
+        "train": split_paths["train"],
+        "val": split_paths["val"],
+        "test": split_paths["test"],
         "names": {int(k): str(v) for k, v in sorted(dataset.names.items())},
     }
     with dataset.yaml_path.open("w", encoding="utf-8") as f:

@@ -31,12 +31,19 @@ def create_dataset(
     parent_dir: str | Path,
     name: str,
     class_names: dict[int, str] | list[str],
+    *,
+    layout: str = "split_first",
 ) -> DatasetInfo:
     """Create a new YOLO26 dataset directory structure and data.yaml."""
+    from .discovery import _split_yaml_paths
     ds_root = Path(parent_dir).resolve() / name
+    split_paths = _split_yaml_paths(layout)
     for split in SPLITS:
-        (ds_root / split / "images").mkdir(parents=True, exist_ok=True)
-        (ds_root / split / "labels").mkdir(parents=True, exist_ok=True)
+        img_dir = ds_root / split_paths[split]
+        parts = list(img_dir.relative_to(ds_root).parts)
+        parts[parts.index("images")] = "labels"
+        (ds_root / Path(*parts)).mkdir(parents=True, exist_ok=True)
+        img_dir.mkdir(parents=True, exist_ok=True)
 
     if isinstance(class_names, list):
         names_dict = {i: n for i, n in enumerate(class_names)}
@@ -44,11 +51,11 @@ def create_dataset(
         names_dict = {int(k): str(v) for k, v in class_names.items()}
 
     yaml_path = ds_root / "data.yaml"
+    # Relative split paths only; no absolute "path" entry for portability.
     payload = {
-        "path": str(ds_root),
-        "train": "train/images",
-        "val": "val/images",
-        "test": "test/images",
+        "train": split_paths["train"],
+        "val": split_paths["val"],
+        "test": split_paths["test"],
         "names": dict(sorted(names_dict.items())),
     }
     with yaml_path.open("w", encoding="utf-8") as f:

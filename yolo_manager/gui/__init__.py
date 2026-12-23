@@ -12,6 +12,7 @@ from yolo_manager.models import (
 
 from .app import Yolo26ManagerApp, main
 from .dialogs import (
+    ClassSplitRatiosDialog,
     ConflictChoiceDialog,
     ConflictReviewDialog,
     DownsampleDialog,
@@ -48,6 +49,7 @@ __all__ = [
     "ExportAugmentWindow",
     "TransformSettingsDialog",
     "ClassTransferMapperCanvas",
+    "ClassSplitRatiosDialog",
     "ConflictChoiceDialog",
     "ConflictReviewDialog",
     "MoveSampleDialog",

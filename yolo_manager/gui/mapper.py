@@ -264,19 +264,22 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         valid_dst = set(dst_ids) | {NO_LABEL_ID}
 
         for src_id, src_name in self.src_classes.items():
+            is_nl_src = src_id == NO_LABEL_ID
             matched_dst = next((k for k, v in self.dst_classes.items() if v == src_name), None)
             default_dst = (
+                NO_LABEL_ID if is_nl_src else
                 matched_dst
                 if matched_dst is not None
                 else (src_id if src_id in self.dst_classes else fallback_dst)
             )
-            if preserve_state and src_id in prev_mapping and prev_mapping[src_id] in valid_dst:
+            allowed_dst = {NO_LABEL_ID} if is_nl_src else valid_dst
+            if preserve_state and src_id in prev_mapping and prev_mapping[src_id] in allowed_dst:
                 self.mapping[src_id] = prev_mapping[src_id]
                 self.included_vars[src_id] = tk.BooleanVar(value=prev_included.get(src_id, False))
                 self.counts_per_class[src_id] = max(0, int(prev_counts.get(src_id, default_count)))
             else:
                 self.mapping[src_id] = default_dst
-                self.included_vars[src_id] = tk.BooleanVar(value=matched_dst is not None)
+                self.included_vars[src_id] = tk.BooleanVar(value=(not is_nl_src) and matched_dst is not None)
                 self.counts_per_class[src_id] = default_count
 
         self._rebuild_controls()
@@ -367,9 +370,9 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             return
         self.included_vars[src_id].set(True)
         self.counts_per_class[src_id] = max(0, int(self.available_counts.get(src_id, 0)))
+        label = NO_LABEL_OPTION if src_id == NO_LABEL_ID else f"{src_id}:{self.src_classes[src_id]}"
         self._set_hint(
-            f"Class {src_id}:{self.src_classes[src_id]} — all "
-            f"{self.counts_per_class[src_id]} available samples selected."
+            f"{label} — all {self.counts_per_class[src_id]} available samples selected."
         )
         self._rebuild_controls()
         self.redraw()
@@ -410,6 +413,7 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             return text if len(text) <= limit else text[: limit - 1] + "…"
 
         for _row_idx, (src_id, src_name) in enumerate(visible):
+            is_nl_src = src_id == NO_LABEL_ID
             row = ctk.CTkFrame(self.controls_frame, fg_color="transparent", height=30)
             row.pack(fill="x", pady=1)
             self._configure_columns(row)
@@ -417,12 +421,14 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             chk = tip(
                 ctk.CTkCheckBox(
                     row,
-                    text=f"{src_id}: {_short(src_name)}",
+                    text=NO_LABEL_OPTION if is_nl_src else f"{src_id}: {_short(src_name)}",
                     variable=self.included_vars[src_id],
                     command=self._on_widget_change,
                     font=ctk.CTkFont(size=11),
                     height=22,
                 ),
+                "Include source images with no labels in the transfer (kept unlabeled)."
+                if is_nl_src else
                 f"Include source class {src_id}: {src_name} in the transfer.",
             )
             chk.grid(row=0, column=0, sticky="w", padx=(2, 4))
@@ -441,12 +447,14 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
             combo = tip(
                 ctk.CTkComboBox(
                     row,
-                    values=dst_options,
+                    values=[NO_LABEL_OPTION] if is_nl_src else dst_options,
                     width=126,
                     height=24,
                     font=ctk.CTkFont(size=11),
                     command=lambda choice, s_id=src_id: self._on_combo_change(s_id, choice),
                 ),
+                "Unlabeled source images stay unlabeled in the target dataset."
+                if is_nl_src else
                 f"Target for source {src_id}. Choose a destination ID/name or no-label to drop its objects.",
             )
             combo.set(dst_label)
@@ -475,6 +483,10 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
     def _on_combo_change(self, src_id: int, choice: str) -> None:
         dst_id = parse_class_choice(choice)
         if dst_id is None:
+            return
+        if src_id == NO_LABEL_ID and dst_id != NO_LABEL_ID:
+            self._set_hint("Unlabeled source images can only stay no-label (they have no boxes).")
+            self._rebuild_controls()
             return
         self.mapping[src_id] = dst_id
         self.redraw()
@@ -517,6 +529,9 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
         elif x >= width * 0.64 and self._active_src_id is not None:
             best_dst = self._nearest_node(self._dst_y, y)
             if best_dst is not None:
+                if self._active_src_id == NO_LABEL_ID and best_dst != NO_LABEL_ID:
+                    self._set_hint("Unlabeled source images can only stay no-label (they have no boxes).")
+                    return
                 self.mapping[self._active_src_id] = best_dst
                 self._active_src_id = None
                 self._set_hint(
@@ -587,8 +602,9 @@ class ClassTransferMapperCanvas(ctk.CTkFrame):
                 src_x + src_box_w - 5, y - 5, src_x + src_box_w + 5, y + 5,
                 fill=color, outline="#14171d",
             )
+            src_label = NO_LABEL_OPTION if src_id == NO_LABEL_ID else f"{src_id}:{self.src_classes[src_id]}"
             self.canvas.create_text(
-                src_x + 7, y, text=f"{src_id}:{self.src_classes[src_id]}",
+                src_x + 7, y, text=src_label,
                 anchor="w", fill="#e6edf3" if included else "#7d8590", font=("TkDefaultFont", 9),
             )
 

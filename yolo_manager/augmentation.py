@@ -14,7 +14,9 @@ from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 from .discovery import (
     SPLITS,
+    _split_yaml_paths,
     copy_credit_files,
+    dataset_layout,
     iter_split_images,
     label_path_for_image,
     load_dataset,
@@ -744,18 +746,22 @@ def augment_dataset(
     progress: ProgressCallback | None = None,
 ) -> DatasetInfo:
     """Create a new YOLO26 dataset with augmented copies (and optional originals)."""
+    layout = dataset_layout(source)
+    split_paths = _split_yaml_paths(layout)
     out_root = Path(output_parent_dir).resolve() / output_name
     for split in SPLITS:
-        (out_root / split / "images").mkdir(parents=True, exist_ok=True)
-        (out_root / split / "labels").mkdir(parents=True, exist_ok=True)
+        img_dir = out_root / split_paths[split]
+        parts = list(img_dir.relative_to(out_root).parts)
+        parts[parts.index("images")] = "labels"
+        (out_root / Path(*parts)).mkdir(parents=True, exist_ok=True)
+        img_dir.mkdir(parents=True, exist_ok=True)
 
     yaml_path = out_root / "data.yaml"
     yaml.safe_dump(
         {
-            "path": str(out_root),
-            "train": "train/images",
-            "val": "val/images",
-            "test": "test/images",
+            "train": split_paths["train"],
+            "val": split_paths["val"],
+            "test": split_paths["test"],
             "names": {int(k): str(v) for k, v in sorted(source.names.items())},
         },
         yaml_path.open("w", encoding="utf-8"),
@@ -774,6 +780,10 @@ def augment_dataset(
     for split in SPLITS:
         imgs = all_split_images[split]
         should_aug = split in splits
+        lbl_parts = list(Path(split_paths[split]).parts)
+        lbl_parts[lbl_parts.index("images")] = "labels"
+        out_lbl_dir = out_root / Path(*lbl_parts)
+        out_img_dir = out_root / split_paths[split]
 
         for img_path in imgs:
             done += 1
@@ -781,8 +791,8 @@ def augment_dataset(
             labels = parse_label_file(lbl_path)
 
             if config.keep_originals or not should_aug:
-                dst_img = out_root / split / "images" / img_path.name
-                dst_lbl = out_root / split / "labels" / f"{img_path.stem}.txt"
+                dst_img = out_img_dir / img_path.name
+                dst_lbl = out_lbl_dir / f"{img_path.stem}.txt"
                 if config.target_size:
                     orig_img = open_rgb_upright(img_path)
                     tw, th = config.target_size
@@ -819,8 +829,8 @@ def augment_dataset(
                     if not aug_labels and config.filters.drop_empty_images:
                         continue
                     stem = f"{img_path.stem}_{config.output_suffix}{copy_idx}"
-                    dst_aug_img = out_root / split / "images" / f"{stem}{img_path.suffix}"
-                    dst_aug_lbl = out_root / split / "labels" / f"{stem}.txt"
+                    dst_aug_img = out_img_dir / f"{stem}{img_path.suffix}"
+                    dst_aug_lbl = out_lbl_dir / f"{stem}.txt"
                     aug_img.save(dst_aug_img)
                     write_label_file(dst_aug_lbl, aug_labels)
 

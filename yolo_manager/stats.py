@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter
 
 from .discovery import SPLITS, iter_split_images, label_path_for_image, parse_label_file
-from .models import DatasetInfo, DatasetStats, SplitClassCounts, SplitName, SplitSummary
+from .models import NO_LABEL_ID, DatasetInfo, DatasetStats, SplitClassCounts, SplitName, SplitSummary
 
 
 def get_split_summary(dataset: DatasetInfo) -> SplitSummary:
@@ -56,6 +56,7 @@ def get_dataset_stats(dataset: DatasetInfo) -> DatasetStats:
     total_images = 0
     total_annotations = 0
     unlabeled_images = 0
+    split_unlabeled: dict[SplitName, int] = {s: 0 for s in SPLITS}
 
     for split in SPLITS:
         images = iter_split_images(dataset.split_images[split])
@@ -65,6 +66,7 @@ def get_dataset_stats(dataset: DatasetInfo) -> DatasetStats:
             labels = parse_label_file(lbl_path)
             if not labels:
                 unlabeled_images += 1
+                split_unlabeled[split] += 1
                 continue
             total_annotations += len(labels)
             seen_in_image = set()
@@ -77,11 +79,16 @@ def get_dataset_stats(dataset: DatasetInfo) -> DatasetStats:
                 img_counts[cid] += 1
                 split_img.setdefault(cid, {s: 0 for s in SPLITS})[split] += 1
 
+    # Treat unlabeled images as a separate pseudo-class for stats/filtering/mapping.
+    img_counts[NO_LABEL_ID] = unlabeled_images
+    split_img[NO_LABEL_ID] = split_unlabeled
+    split_inst[NO_LABEL_ID] = {s: 0 for s in SPLITS}
+
     all_ids = (
         set(dataset.names.keys())
         | set(img_counts.keys())
         | set(inst_counts.keys())
-    )
+    ) | {NO_LABEL_ID}
     class_split_counts = {
         cid: SplitClassCounts(
             images={s: split_img.get(cid, {}).get(s, 0) for s in SPLITS},

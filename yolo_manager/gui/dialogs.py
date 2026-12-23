@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Transfer conflict review and single-sample move dialogs."""
 
+import math
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
@@ -13,6 +14,7 @@ from PIL import ImageTk
 from yolo_manager.discovery import SPLITS
 from yolo_manager.models import (
     NO_LABEL_ID,
+    NO_LABEL_NAME,
     NO_LABEL_OPTION,
     DatasetInfo,
     LabelLine,
@@ -25,11 +27,13 @@ from yolo_manager.models import (
 from yolo_manager.sampling import (
     DownsampleOptions,
     DownsamplePlan,
+    collect_downsample_records,
     format_downsample_summary,
     plan_downsample,
     render_sample_image,
 )
-from yolo_manager.transfer import TransferConflict
+from yolo_manager.stats import get_dataset_stats
+from yolo_manager.transfer import TransferConflict, build_transfer_items, normalize_ratios
 
 from .theme import (
     BLUE_BORDER,
@@ -317,16 +321,16 @@ class MoveSampleDialog(ctk.CTkToplevel):
         ctk.CTkLabel(
             self,
             text="Source classes in this image: "
-                 + ", ".join(
+                 + (", ".join(
                      f"{cid}: {source_names.get(cid, '?')}" for cid in sorted(sample.class_ids)
-                 ) or "—",
+                 ) if sample.class_ids else f"{NO_LABEL_OPTION} (no labels)"),
             font=ctk.CTkFont(size=11), text_color=TEXT_MUTED,
         ).grid(row=1, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 6))
 
         src_choices = [f"{cid}: {source_names.get(cid, '?')}" for cid in sorted(sample.class_ids)]
         if not src_choices:
-            src_choices = [f"{cid}: {source_names.get(cid, '?')}" for cid in sorted(source_names)]
-        dst_choices = class_choices(target_names)
+            src_choices = [NO_LABEL_OPTION]
+        dst_choices = [NO_LABEL_OPTION] if not sample.class_ids else class_choices(target_names)
         self.src_combo = ctk.CTkComboBox(
             self, values=src_choices, width=260,
             command=self._on_source_change,
@@ -373,8 +377,9 @@ class MoveSampleDialog(ctk.CTkToplevel):
     def _on_source_change(self, choice: str) -> None:
         src_id = self._parse_id(choice)
         self._selected_src = src_id
+        values = [NO_LABEL_OPTION] if is_no_label(src_id) else class_choices(self.target_names)
+        self.dst_combo.configure(values=values)
         mapped = self.mapping.get(src_id) if src_id is not None else None
-        values = self.dst_combo.cget("values")
         if mapped is not None and any(self._parse_id(c) == mapped for c in values):
             self.dst_combo.set(format_class_choice(mapped, self.target_names))
         elif values:
@@ -386,7 +391,9 @@ class MoveSampleDialog(ctk.CTkToplevel):
         dst_id = self._parse_id(self.dst_combo.get())
         mapped = self.mapping.get(src_id) if src_id is not None else None
         parts: list[str] = []
-        if mapped is None:
+        if is_no_label(src_id):
+            parts.append("Unlabeled source image → no-label (stays unlabeled in the target).")
+        elif mapped is None:
             parts.append(f"Class {src_id} is not mapped — choose the target above.")
         else:
             src_name = self.source_names.get(src_id, "?")
@@ -421,6 +428,8 @@ class MoveSampleDialog(ctk.CTkToplevel):
                 "Invalid Class", "Choose valid source and target classes.", parent=self
             )
             return
+        if is_no_label(src_id):
+            dst_id = NO_LABEL_ID
         mapping = dict(self.mapping)
         mapping[src_id] = dst_id
         self._on_apply(src_id, dst_id, self.move_var.get(), mapping)
@@ -443,6 +452,8 @@ class DownsampleDialog(ctk.CTkToplevel):
         self.dataset = dataset
         self._on_apply = on_apply
         self._plan: DownsamplePlan | None = None
+        self._records = None
+        self._preview_after: str | None = None
         self.title(f"Down-sample — {dataset.name}")
         self.geometry("680x660")
         self.minsize(600, 560)
@@ -469,12 +480,12 @@ class DownsampleDialog(ctk.CTkToplevel):
         ctk.CTkLabel(cfg, text="Mode:").grid(row=0, column=0, sticky="w", padx=8, pady=6)
         ctk.CTkOptionMenu(
             cfg, variable=self.mode_var, values=list(self.MODES), width=150,
-            command=lambda _v: self.refresh_preview(),
+            command=lambda _v: self._schedule_preview(),
         ).grid(row=0, column=1, sticky="w", pady=6)
         ctk.CTkLabel(cfg, text="Count:").grid(row=0, column=2, sticky="e", padx=(12, 4), pady=6)
         ctk.CTkOptionMenu(
             cfg, variable=self.count_var, values=list(self.COUNT_MODES), width=120,
-            command=lambda _v: self.refresh_preview(),
+            command=lambda _v: self._schedule_preview(),
         ).grid(row=0, column=3, sticky="w", pady=6)
 
         def _entry(row: int, label: str, default: str, tip_text: str) -> ctk.CTkEntry:
@@ -482,7 +493,7 @@ class DownsampleDialog(ctk.CTkToplevel):
             widget = tip(ctk.CTkEntry(cfg, width=110), tip_text)
             widget.insert(0, default)
             widget.grid(row=row, column=1, sticky="w", pady=3)
-            widget.bind("<KeyRelease>", lambda _e: self.refresh_preview())
+            widget.bind("<KeyRelease>", lambda _e: self._schedule_preview())
             return widget
 
         self.class_cap = _entry(
@@ -496,7 +507,7 @@ class DownsampleDialog(ctk.CTkToplevel):
             entry = ctk.CTkEntry(split_row, width=64)
             entry.insert(0, "100")
             entry.grid(row=0, column=i * 2 + 1, padx=(0, 8))
-            entry.bind("<KeyRelease>", lambda _e: self.refresh_preview())
+            entry.bind("<KeyRelease>", lambda _e: self._schedule_preview())
             self.split_entries[split] = entry
         ctk.CTkLabel(cfg, text="Per-split caps:").grid(row=2, column=0, sticky="w", padx=8, pady=3)
         self.total_entry = _entry(
@@ -508,7 +519,7 @@ class DownsampleDialog(ctk.CTkToplevel):
         self.keep_unlabeled = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(
             cfg, text="Always keep unlabeled images", variable=self.keep_unlabeled,
-            command=self.refresh_preview, font=ctk.CTkFont(size=11),
+            command=self._schedule_preview, font=ctk.CTkFont(size=11),
         ).grid(row=5, column=1, columnspan=2, sticky="w", pady=(4, 2))
 
         ctk.CTkButton(
@@ -535,7 +546,9 @@ class DownsampleDialog(ctk.CTkToplevel):
             hover_color=BLUE_HOVER, command=self._in_place,
         ).pack(side="right", padx=4)
 
-        self.refresh_preview()
+        # One synchronous scan on open so the first preview is ready immediately;
+        # later option edits reuse the cached records with debounced refreshes.
+        self._run_preview()
 
     def _collect_options(self) -> DownsampleOptions:
         def _int(widget: ctk.CTkEntry, default: int) -> int:
@@ -556,13 +569,40 @@ class DownsampleDialog(ctk.CTkToplevel):
             keep_unlabeled=self.keep_unlabeled.get(),
         )
 
-    def refresh_preview(self) -> None:
+    def _get_records(self):
+        if self._records is None:
+            self._records = collect_downsample_records(self.dataset)
+        return self._records
+
+    def _schedule_preview(self, delay_ms: int = 180) -> None:
+        """Debounce preview rebuilds so mid-typing edits don't block/freeze the UI."""
+        if not self.winfo_exists():
+            return
+        if self._preview_after is not None:
+            try:
+                self.after_cancel(self._preview_after)
+            except Exception:
+                pass
+            self._preview_after = None
         try:
-            plan = plan_downsample(self.dataset, self._collect_options())
+            self._preview_after = self.after(delay_ms, self._run_preview)
+        except Exception:
+            self._preview_after = None
+
+    def _run_preview(self) -> None:
+        self._preview_after = None
+        if not self.winfo_exists():
+            return
+        try:
+            plan = plan_downsample(self.dataset, self._collect_options(), records=self._get_records())
         except Exception as exc:  # options edited mid-typing
+            if not self.winfo_exists():
+                return
             self.summary.delete("1.0", "end")
             self.summary.insert("1.0", f"Could not build preview: {exc}")
             self._plan = None
+            return
+        if not self.winfo_exists():
             return
         self._plan = plan
         self.summary.delete("1.0", "end")
@@ -570,8 +610,11 @@ class DownsampleDialog(ctk.CTkToplevel):
             "1.0", format_downsample_summary(plan, self.dataset.names)
         )
 
+    def refresh_preview(self) -> None:
+        self._schedule_preview(delay_ms=0)
+
     def _require_plan(self) -> DownsamplePlan | None:
-        plan = self._plan or plan_downsample(self.dataset, self._collect_options())
+        plan = self._plan or plan_downsample(self.dataset, self._collect_options(), records=self._get_records())
         if not plan.remove:
             messagebox.showinfo(
                 "Nothing to Down-sample",
@@ -610,4 +653,240 @@ class DownsampleDialog(ctk.CTkToplevel):
         if not name:
             return
         self._on_apply(plan, False, name.strip())
+        self.destroy()
+
+
+class ClassSplitRatiosDialog(ctk.CTkToplevel):
+    """Edit the full train/val/test split ratio for every source class."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        source: DatasetInfo,
+        global_ratios: dict[SplitName, float],
+        per_class_ratios: dict[int, dict[SplitName, float]],
+        mapping: dict[int, int],
+        counts_per_class: dict[int, int],
+        on_apply: Callable[[dict[int, dict[SplitName, float]]], None],
+    ) -> None:
+        super().__init__(parent)
+        self.source = source
+        self._global_ratios = normalize_ratios(global_ratios)
+        self._mapping = dict(mapping)
+        self._counts = dict(counts_per_class)
+        self._on_apply = on_apply
+        self.title(f"Per-Class Split Ratios — {source.name}")
+        self.geometry("640x680")
+        self.minsize(580, 520)
+        self.transient(parent)
+        self.grab_set()
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(4, weight=1)
+
+        ctk.CTkLabel(
+            self, text="Train / Val / Test ratio for every class",
+            font=ctk.CTkFont(weight="bold"),
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 2))
+        tip(
+            ctk.CTkLabel(
+                self,
+                text="Each class distributes its selected images by its own ratio. "
+                     "Set val/test to 0 to keep a class out of those splits.",
+                font=ctk.CTkFont(size=11), text_color=TEXT_MUTED,
+                wraplength=600, justify="left",
+            ),
+            "Ratios are normalized per class. images shared by several classes are deduplicated.",
+        ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 8))
+
+        quick = ctk.CTkFrame(self, fg_color=BLUE_SOFT, corner_radius=6)
+        quick.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 6))
+        tip(
+            ctk.CTkLabel(quick, text="Set all classes:", font=ctk.CTkFont(size=11, weight="bold")),
+            "Fill every class row with the same ratios.",
+        ).pack(side="left", padx=(10, 6), pady=6)
+        self._quick_entries: dict[SplitName, ctk.CTkEntry] = {}
+        for split, short in (("train", "tr"), ("val", "va"), ("test", "te")):
+            entry = tip(ctk.CTkEntry(quick, width=56), f"Default {split} ratio applied to all classes.")
+            entry.insert(0, f"{self._global_ratios[split]:g}")
+            entry.pack(side="left", padx=2, pady=6)
+            self._quick_entries[split] = entry
+            tip(ctk.CTkLabel(quick, text=short, font=ctk.CTkFont(size=11)), split).pack(
+                side="left", padx=(0, 6)
+            )
+        ctk.CTkButton(
+            quick, text="Apply to All", width=100, height=26,
+            fg_color=BLUE_PRIMARY, hover_color=BLUE_HOVER, command=self._apply_to_all,
+        ).pack(side="left", padx=4, pady=6)
+        ctk.CTkButton(
+            quick, text="Reset to Global", width=120, height=26,
+            fg_color=BLUE_SOFT, hover_color=BLUE_SOFT_HOVER, command=self._reset_to_global,
+        ).pack(side="left", padx=4, pady=6)
+
+        col_specs = ((0, 44), (1, 120), (0, 62), (0, 62), (0, 62))
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 2))
+        for col, (weight, minsize) in enumerate(col_specs):
+            header.grid_columnconfigure(col, weight=weight, minsize=minsize)
+        ctk.CTkLabel(header, text="ID", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=0, column=0, sticky="w", padx=6
+        )
+        ctk.CTkLabel(header, text="Class", font=ctk.CTkFont(size=11, weight="bold")).grid(
+            row=0, column=1, sticky="w", padx=6
+        )
+        for i, split in enumerate(SPLITS):
+            ctk.CTkLabel(header, text=split, font=ctk.CTkFont(size=11, weight="bold")).grid(
+                row=0, column=2 + i, padx=4
+            )
+
+        self.rows = ctk.CTkScrollableFrame(self, height=220)
+        self.rows.grid(row=4, column=0, sticky="nsew", padx=12, pady=(0, 6))
+        for col, (weight, minsize) in enumerate(col_specs):
+            self.rows.grid_columnconfigure(col, weight=weight, minsize=minsize)
+
+        unlabeled = get_dataset_stats(self.source).unlabeled_images
+        class_ids = sorted(self.source.names) + ([NO_LABEL_ID] if unlabeled else [])
+        self.class_entries: dict[int, dict[SplitName, ctk.CTkEntry]] = {}
+        for row, cid in enumerate(class_ids):
+            ratio = normalize_ratios(per_class_ratios.get(cid) or self._global_ratios)
+            ctk.CTkLabel(self.rows, text=str(cid), font=ctk.CTkFont(size=11)).grid(
+                row=row, column=0, sticky="w", padx=6, pady=2
+            )
+            ctk.CTkLabel(
+                self.rows,
+                text=NO_LABEL_NAME if cid == NO_LABEL_ID else self.source.names[cid],
+                font=ctk.CTkFont(size=11), anchor="w",
+            ).grid(row=row, column=1, sticky="ew", padx=6, pady=2)
+            entries: dict[SplitName, ctk.CTkEntry] = {}
+            for i, split in enumerate(SPLITS):
+                entry = ctk.CTkEntry(self.rows, width=58)
+                entry.insert(0, f"{ratio[split]:g}")
+                entry.grid(row=row, column=2 + i, padx=4, pady=2)
+                entry.bind("<KeyRelease>", lambda _e: self._schedule_preview())
+                entries[split] = entry
+            self.class_entries[cid] = entries
+
+        tip(
+            ctk.CTkLabel(
+                self, text="Planned placement (images per class / split):",
+                font=ctk.CTkFont(size=11, weight="bold"),
+            ),
+            "Resulting split counts using the current ratios and per-class sample counts.",
+        ).grid(row=5, column=0, sticky="w", padx=12, pady=(2, 2))
+        self.summary = ctk.CTkTextbox(self, height=120, font=ctk.CTkFont(family="Consolas", size=11))
+        self.summary.grid(row=6, column=0, sticky="nsew", padx=12, pady=(0, 4))
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=7, column=0, sticky="ew", padx=12, pady=(4, 12))
+        ctk.CTkButton(
+            footer, text="Cancel", width=80, fg_color="#374151", command=self.destroy
+        ).pack(side="right", padx=4)
+        ctk.CTkButton(
+            footer, text="Save Ratios", width=120, fg_color=BLUE_PRIMARY,
+            hover_color=BLUE_HOVER, command=self._save,
+        ).pack(side="right", padx=4)
+        ctk.CTkButton(
+            footer, text="Refresh Preview", width=130, fg_color=BLUE_SOFT,
+            hover_color=BLUE_SOFT_HOVER, command=self.refresh_preview,
+        ).pack(side="right", padx=4)
+
+        self.refresh_preview()
+
+    def _read_ratios(self, *, strict: bool) -> dict[int, dict[SplitName, float]] | None:
+        result: dict[int, dict[SplitName, float]] = {}
+        for cid, entries in self.class_entries.items():
+            values: dict[SplitName, float] = {}
+            for split in SPLITS:
+                raw = entries[split].get().strip()
+                try:
+                    val = float(raw) if raw else self._global_ratios[split]
+                except ValueError:
+                    if strict:
+                        messagebox.showerror(
+                            "Invalid Ratio", f"Enter a number for {split} of class {cid}.", parent=self
+                        )
+                        return None
+                    val = self._global_ratios[split]
+                if not math.isfinite(val) or val < 0:
+                    if strict:
+                        messagebox.showerror(
+                            "Invalid Ratio",
+                            f"Ratios must be non-negative numbers (class {cid}).", parent=self,
+                        )
+                        return None
+                    val = self._global_ratios[split]
+                values[split] = val
+            result[cid] = normalize_ratios(values)
+        return result
+
+    def _apply_to_all(self) -> None:
+        values: dict[SplitName, float] = {}
+        for split in SPLITS:
+            try:
+                val = float(self._quick_entries[split].get().strip() or 0)
+            except ValueError:
+                messagebox.showerror("Invalid Ratio", "Enter numeric values for all three splits.", parent=self)
+                return
+            if not math.isfinite(val) or val < 0:
+                messagebox.showerror("Invalid Ratio", "Ratios must be non-negative numbers.", parent=self)
+                return
+            values[split] = val
+        norm = normalize_ratios(values)
+        for entries in self.class_entries.values():
+            for split in SPLITS:
+                entries[split].delete(0, "end")
+                entries[split].insert(0, f"{norm[split]:g}")
+        self.refresh_preview()
+
+    def _reset_to_global(self) -> None:
+        for split in SPLITS:
+            entry = self._quick_entries[split]
+            entry.delete(0, "end")
+            entry.insert(0, f"{self._global_ratios[split]:g}")
+        for entries in self.class_entries.values():
+            for split in SPLITS:
+                entries[split].delete(0, "end")
+                entries[split].insert(0, f"{self._global_ratios[split]:g}")
+        self.refresh_preview()
+
+    def refresh_preview(self) -> None:
+        ratios = self._read_ratios(strict=False) or {}
+        lines = ["  ID  Class              tr   va   te   (selected)"]
+        try:
+            items = build_transfer_items(
+                self.source, self._mapping, self._counts,
+                split_ratios=self._global_ratios,
+                per_class_split_ratios=ratios,
+                seed=42,
+            )
+            split_totals = {s: 0 for s in SPLITS}
+            for cid in sorted(self.class_entries):
+                counts = {s: 0 for s in SPLITS}
+                for item in items:
+                    if cid in item.selected_ids:
+                        counts[item.target_split] += 1
+                label = NO_LABEL_NAME if cid == NO_LABEL_ID else self.source.names.get(cid, "?")
+                name = label[:16]
+                lines.append(
+                    f"{cid:>4}  {name:<16}  {counts['train']:>3}  {counts['val']:>3}  "
+                    f"{counts['test']:>3}  ({self._counts.get(cid, 0)})"
+                )
+                for split in SPLITS:
+                    split_totals[split] += counts[split]
+            lines.append("-" * 52)
+            lines.append(
+                f"    Unique images: tr={sum(1 for i in items if i.target_split == 'train')}  "
+                f"va={sum(1 for i in items if i.target_split == 'val')}  "
+                f"te={sum(1 for i in items if i.target_split == 'test')}"
+            )
+            lines.append("Shared multi-class images count toward each of their classes.")
+        except Exception as exc:
+            lines.append(f"Preview unavailable: {exc}")
+        self.summary.delete("1.0", "end")
+        self.summary.insert("1.0", "\n".join(lines))
+
+    def _save(self) -> None:
+        ratios = self._read_ratios(strict=True)
+        if ratios is None:
+            return
+        self._on_apply(ratios)
         self.destroy()

@@ -76,16 +76,24 @@ def build_transfer_items(
     counts_per_class: dict[int, int],
     *,
     split_ratios: dict[SplitName, float] | None = None,
+    per_class_split_ratios: dict[int, dict[SplitName, float]] | None = None,
     seed: int | None = 42,
 ) -> list[TransferItem]:
     """Select images for all mapped classes, deduplicating multi-class images.
 
-    An image containing several selected classes appears only once; all of its
-    selected class IDs are recorded in ``selected_ids`` so every mapped ID is
-    updated when the image is transferred.
+    Every source class distributes its own selected images across
+    train/val/test using its entry in ``per_class_split_ratios``, falling back to
+    ``split_ratios`` (then 0.7/0.2/0.1). An image containing several selected
+    classes appears only once with all of its selected class IDs recorded in
+    ``selected_ids``; its destination split minimizes the overflow against every
+    selecting class's target counts.
     """
+    default_ratios = normalize_ratios(split_ratios or {"train": 0.7, "val": 0.2, "test": 0.1})
+    overrides = per_class_split_ratios or {}
     by_path: dict[Path, TransferItem] = {}
-    for src_id, dst_id in mapping.items():
+    class_images: dict[int, list[Path]] = {}
+
+    for src_id in mapping:
         want = max(0, int(counts_per_class.get(src_id, 0)))
         if want == 0:
             continue
@@ -93,32 +101,56 @@ def build_transfer_items(
         for split in SPLITS:
             for img_path in iter_split_images(source.split_images[split]):
                 lbl_path = label_path_for_image(source, split, img_path)
-                if any(lbl.class_id == src_id for lbl in parse_label_file(lbl_path)):
+                labels = parse_label_file(lbl_path)
+                is_match = (
+                    not labels if src_id == NO_LABEL_ID
+                    else any(lbl.class_id == src_id for lbl in labels)
+                )
+                if is_match:
                     candidates.append((split, img_path, lbl_path))
 
-        rng = random.Random(seed)
+        rng = random.Random(None if seed is None else f"{seed}:{src_id}")
         if seed is not None:
             rng.shuffle(candidates)
+        class_images[src_id] = []
         for split, img_path, lbl_path in candidates[:want]:
             key = img_path.resolve()
-            if key in by_path:
-                by_path[key].selected_ids.add(src_id)
-                continue
-            by_path[key] = TransferItem(
-                split=split,
-                image_path=img_path,
-                label_path=lbl_path,
-                labels=parse_label_file(lbl_path),
-                selected_ids={src_id},
-            )
+            class_images[src_id].append(key)
+            if key not in by_path:
+                by_path[key] = TransferItem(
+                    split=split,
+                    image_path=img_path,
+                    label_path=lbl_path,
+                    labels=parse_label_file(lbl_path),
+                    selected_ids=set(),
+                )
+            by_path[key].selected_ids.add(src_id)
 
     items = list(by_path.values())
-    alloc = allocate_counts(len(items), split_ratios or {"train": 0.7, "val": 0.2, "test": 0.1})
-    cursor = 0
-    for split in SPLITS:
-        for item in items[cursor : cursor + alloc[split]]:
-            item.target_split = split
-        cursor += alloc[split]
+    targets = {
+        cid: allocate_counts(len(paths), normalize_ratios(overrides.get(cid) or default_ratios))
+        for cid, paths in class_images.items()
+    }
+    used = {cid: {s: 0 for s in SPLITS} for cid in class_images}
+
+    order_rng = random.Random(seed)
+    ordered = list(items)
+    if seed is not None:
+        order_rng.shuffle(ordered)
+    ordered.sort(key=lambda it: len(it.selected_ids))  # stable: single-class images first
+
+    for item in ordered:
+        best_split = min(
+            SPLITS,
+            key=lambda s: (
+                sum(max(0, used[cid][s] + 1 - targets[cid][s]) for cid in item.selected_ids),
+                -sum(max(0, targets[cid][s] - used[cid][s]) for cid in item.selected_ids),
+                SPLITS.index(s),
+            ),
+        )
+        item.target_split = best_split
+        for cid in item.selected_ids:
+            used[cid][best_split] += 1
     return items
 
 
@@ -134,14 +166,12 @@ def find_conflicts(items: list[TransferItem], mapping: dict[int, int]) -> list[T
 
 
 def _prepare_target_names(target: DatasetInfo, mapping: dict[int, int], source: DatasetInfo) -> None:
-    dirty = False
     for src_id, dst_id in mapping.items():
         if is_no_label(dst_id) or dst_id in target.names:
             continue
         target.names[dst_id] = source.names.get(src_id, f"class_{src_id}")
-        dirty = True
-    if dirty:
-        save_data_yaml(target)
+    # Always keep data.yaml consistent with the target's on-disk layout.
+    save_data_yaml(target)
     # Preserve dataset notes/credits when merging into another dataset.
     copy_credit_files(source.root, target.root, source_name=source.name)
 

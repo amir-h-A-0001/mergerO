@@ -5,13 +5,14 @@ import shutil
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .discovery import (
     SPLITS,
     copy_credit_files,
+    dataset_layout,
     iter_split_images,
     label_path_for_image,
     parse_label_file,
@@ -32,7 +33,10 @@ def get_samples_by_class(
     splits: Iterable[SplitName] = SPLITS,
     seed: int | None = 42,
 ) -> list[SampleRecord]:
-    """Retrieve up to `limit` samples containing `class_id`."""
+    """Retrieve up to `limit` samples containing `class_id`.
+
+    ``NO_LABEL_ID`` selects images with no label boxes (unlabeled samples).
+    """
     rng = random.Random(seed)
     matches: list[SampleRecord] = []
 
@@ -40,7 +44,11 @@ def get_samples_by_class(
         for img_path in iter_split_images(dataset.split_images[split]):
             lbl_path = label_path_for_image(dataset, split, img_path)
             labels = parse_label_file(lbl_path)
-            if any(lbl.class_id == class_id for lbl in labels):
+            is_match = (
+                not labels if class_id == NO_LABEL_ID
+                else any(lbl.class_id == class_id for lbl in labels)
+            )
+            if is_match:
                 matches.append(
                     SampleRecord(
                         dataset_name=dataset.name,
@@ -274,6 +282,11 @@ def _records_for(dataset: DatasetInfo) -> list[_ImageRecord]:
     return records
 
 
+def collect_downsample_records(dataset: DatasetInfo) -> list[Any]:
+    """Scan a dataset once; reuse the result across down-sample previews."""
+    return _records_for(dataset)
+
+
 def _summarize(records: list[_ImageRecord], class_ids: Iterable[int]) -> DownsampleSummary:
     images_by_split = {s: 0 for s in SPLITS}
     instances_by_split = {s: 0 for s in SPLITS}
@@ -416,9 +429,13 @@ def _select_per_split(
     return keep
 
 
-def plan_downsample(dataset: DatasetInfo, options: DownsampleOptions) -> DownsamplePlan:
+def plan_downsample(
+    dataset: DatasetInfo,
+    options: DownsampleOptions,
+    records: list[_ImageRecord] | None = None,
+) -> DownsamplePlan:
     """Compute a deterministic keep/remove set without touching files."""
-    records = _records_for(dataset)
+    records = list(records) if records is not None else _records_for(dataset)
     by_path = {rec.image_path.resolve(): rec for rec in records}
     class_ids = sorted(
         set(dataset.names) | set().union(*(r.class_ids for r in records))
@@ -524,8 +541,8 @@ def export_downsampled_dataset(
     *,
     progress: ProgressCallback | None = None,
 ) -> tuple[DatasetInfo, DownsampleResult]:
-    """Copy the kept pairs into a fresh canonical dataset folder."""
-    out = create_dataset(parent_dir, name, dataset.names)
+    """Copy the kept pairs into a fresh dataset using the source's split layout."""
+    out = create_dataset(parent_dir, name, dataset.names, layout=dataset_layout(dataset))
     result = DownsampleResult(output=out)
     keep = {p.resolve() for p in plan.keep}
     pairs: list[tuple[SplitName, Path, Path]] = []

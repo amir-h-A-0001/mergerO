@@ -22,6 +22,8 @@ CANVAS_BG = "#111318"
 
 
 def class_color_hex(class_id: int) -> str:
+    if class_id == -1:
+        return "#6b7280"
     rng = random.Random(class_id * 9973 + 17)
     r = rng.randint(90, 255)
     g = rng.randint(90, 255)
